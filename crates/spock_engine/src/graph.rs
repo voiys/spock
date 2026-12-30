@@ -87,6 +87,48 @@ pub struct ExploredGraph {
     pub step_property_violations: BTreeMap<String, (u32, u32)>,
 }
 
+impl ExploredGraph {
+    /// Number of distinct reachable states in the explored graph.
+    pub fn state_count(&self) -> usize {
+        self.states.len()
+    }
+
+    /// Whether the explored graph contains no reachable states.
+    pub fn is_empty(&self) -> bool {
+        self.states.is_empty()
+    }
+
+    /// Sorted, deduplicated outgoing transition targets for state `id` (including self-loops).
+    pub fn successors(&self, id: usize) -> &[u32] {
+        &self.succs[id]
+    }
+
+    /// Total number of deduplicated directed edges across all explored states.
+    pub fn edge_count(&self) -> usize {
+        self.succs.iter().map(Vec::len).sum()
+    }
+
+    /// Decodes all field values of state `id` in `Program::state_fields` order.
+    pub fn decode_state(&self, id: usize) -> Vec<Value> {
+        self.states[id].clone()
+    }
+
+    /// Decodes a single field value of state `id` by `Program::state_fields` index.
+    pub fn decode_field(&self, id: usize, field: usize) -> Option<Value> {
+        self.states.get(id).and_then(|fields| fields.get(field)).cloned()
+    }
+
+    /// 1-indexed BFS depth of state `id`.
+    pub fn depth_of(&self, id: usize) -> u32 {
+        self.state_depth[id]
+    }
+
+    /// Shortest-path BFS parent state index of state `id`, or `None` for initial states.
+    pub fn parent_state(&self, id: usize) -> Option<u32> {
+        self.parent[id].map(|(parent_idx, _)| parent_idx)
+    }
+}
+
 /// Computes the canonical deduplication key for `state` (respecting explicit model `symmetry`
 /// and `view`, never `auto_symmetry`).
 fn state_key<'s>(
@@ -296,7 +338,7 @@ fn explore_here(program: &Program, options: &GraphOptions) -> Result<ExploredGra
 
     while !truncated && level_start < level_end {
         let cur_depth = state_depth[level_start];
-        let at_depth_cap = options.max_depth.is_some_and(|cap| cur_depth >= cap);
+        let depth_cap = options.max_depth.filter(|&cap| cur_depth >= cap);
 
         // Promote to Cranelift native machine code once the state space is non-trivial.
         if compiled.code.wants_native
@@ -358,11 +400,10 @@ fn explore_here(program: &Program, options: &GraphOptions) -> Result<ExploredGra
                 let target_idx = if let Some(&existing) = seen.get(&key) {
                     existing
                 } else {
-                    if at_depth_cap {
+                    if let Some(cap) = depth_cap {
                         truncated = true;
                         level_truncated = true;
-                        truncation_reason =
-                            Some(format!("max_depth ({})", options.max_depth.unwrap()));
+                        truncation_reason = Some(format!("max_depth ({cap})"));
                         return Ok(true);
                     }
                     if state_words.len() as u64 >= options.max_states {
@@ -450,7 +491,7 @@ fn explore_here(program: &Program, options: &GraphOptions) -> Result<ExploredGra
             out.dedup();
             succs[u_usize] = out;
 
-            if level_truncated && !at_depth_cap {
+            if level_truncated && depth_cap.is_none() {
                 // Stopped mid-state due to max_states; do not classify this state as deadlock.
                 break;
             }
