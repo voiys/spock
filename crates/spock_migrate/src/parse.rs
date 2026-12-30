@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 
 use tree_sitter::{Node, Parser};
 
-use crate::ast::*;
+use crate::{
+    ast::*,
+    observe::{DirEntryInfo, MigrateObserver, scan_dir_entries_with_paths},
+};
 
 /// Standard TLA+ library modules recognized as built-in (not loaded from disk).
 pub const STDLIB_MODULES: &[&str] = &[
@@ -214,11 +217,18 @@ pub fn parse_tla(source: &str) -> Result<TlaModule, String> {
 /// Load a `.tla` file and recursively load any non-stdlib `EXTENDS` modules from the same
 /// directory or embedded in the same `.tla` file (in topological dependency order).
 pub fn load_module_graph(entry_path: &Path) -> Result<Vec<TlaModule>, String> {
+    load_module_graph_with_observer(entry_path, &mut None)
+}
+
+pub(crate) fn load_module_graph_with_observer(
+    entry_path: &Path,
+    observer: &mut Option<&mut dyn MigrateObserver>,
+) -> Result<Vec<TlaModule>, String> {
     let dir = entry_path.parent().unwrap_or_else(|| Path::new("."));
     let mut visited = HashSet::new();
     let mut ordered = Vec::new();
     let mut inline_mods: HashMap<String, TlaModule> = HashMap::new();
-    load_rec(entry_path, dir, &mut visited, &mut ordered, &mut inline_mods)?;
+    load_rec(entry_path, dir, &mut visited, &mut ordered, &mut inline_mods, observer)?;
     Ok(ordered)
 }
 
@@ -228,6 +238,7 @@ fn load_module_deps(
     visited: &mut HashSet<String>,
     ordered: &mut Vec<TlaModule>,
     inline_mods: &mut HashMap<String, TlaModule>,
+    observer: &mut Option<&mut dyn MigrateObserver>,
 ) -> Result<(), String> {
     if !visited.insert(module.name.clone()) {
         return Ok(());
@@ -252,10 +263,10 @@ fn load_module_deps(
             return Err(format!("cyclic import in {}: {kind} {name}", module.name));
         }
         if let Some(inline_m) = inline_mods.remove(name) {
-            load_module_deps(inline_m, dir, visited, ordered, inline_mods)?;
+            load_module_deps(inline_m, dir, visited, ordered, inline_mods, observer)?;
         } else {
             let sibling = dir.join(format!("{name}.tla"));
-            load_rec(&sibling, dir, visited, ordered, inline_mods)
+            load_rec(&sibling, dir, visited, ordered, inline_mods, observer)
                 .map_err(|e| format!("{}: {kind} {name}: {e}", module.name))?;
             if !visited.contains(name) {
                 return Err(format!("{} does not declare module {name}", sibling.display()));
@@ -272,27 +283,95 @@ fn load_rec(
     visited: &mut HashSet<String>,
     ordered: &mut Vec<TlaModule>,
     inline_mods: &mut HashMap<String, TlaModule>,
+    observer: &mut Option<&mut dyn MigrateObserver>,
 ) -> Result<(), String> {
-    let src = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let src = match std::fs::read_to_string(path) {
+        Ok(s) => {
+            if let Some(obs) = observer.as_deref_mut() {
+                obs.on_file_read(path, &s);
+            }
+            s
+        }
+        Err(e) => {
+            if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
+            {
+                if let Some(obs) = observer.as_deref_mut() {
+                    obs.on_missing_probe(path);
+                }
+            } else if let Some(obs) = observer.as_deref_mut() {
+                obs.on_incomplete_observation();
+            }
+            return Err(format!("{}: {e}", path.display()));
+        }
+    };
     let mut all_mods = parse_tla_all(&src)?;
     let main_mod = all_mods.remove(0);
     for m in all_mods {
         inline_mods.entry(m.name.clone()).or_insert(m);
     }
-    load_module_deps(main_mod, dir, visited, ordered, inline_mods)
+    load_module_deps(main_mod, dir, visited, ordered, inline_mods, observer)
+}
+
+fn list_dir_sorted(
+    dir: &Path,
+    observer: &mut Option<&mut dyn MigrateObserver>,
+) -> Option<Vec<DirEntryInfo>> {
+    if dir.as_os_str().is_empty() {
+        return None;
+    }
+    let items = match scan_dir_entries_with_paths(dir) {
+        Ok(items) => items,
+        Err(e) => {
+            if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
+            {
+                if let Some(obs) = observer.as_deref_mut() {
+                    obs.on_missing_probe(dir);
+                }
+            } else if let Some(obs) = observer.as_deref_mut() {
+                obs.on_incomplete_observation();
+            }
+            return None;
+        }
+    };
+    if let Some(obs) = observer.as_deref_mut() {
+        let tags: Vec<String> = items.iter().map(|entry| entry.tag.clone()).collect();
+        obs.on_dir_listing(dir, &tags);
+    }
+    Some(items)
 }
 
 fn find_inline_module_in_dir(
     mod_name: &str,
     dir: &Path,
+    observer: &mut Option<&mut dyn MigrateObserver>,
 ) -> Option<(TlaModule, HashMap<String, TlaModule>)> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    for ent in entries.flatten() {
-        let p = ent.path();
+    let entries = list_dir_sorted(dir, observer)?;
+    for entry in entries {
+        let p = entry.path;
         if p.extension().and_then(|s| s.to_str()) != Some("tla") {
             continue;
         }
-        let Ok(src) = std::fs::read_to_string(&p) else { continue };
+        let src = match std::fs::read_to_string(&p) {
+            Ok(s) => {
+                if let Some(obs) = observer.as_deref_mut() {
+                    obs.on_file_read(&p, &s);
+                }
+                s
+            }
+            Err(e) => {
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) {
+                    if let Some(obs) = observer.as_deref_mut() {
+                        obs.on_missing_probe(&p);
+                    }
+                } else if let Some(obs) = observer.as_deref_mut() {
+                    obs.on_incomplete_observation();
+                }
+                continue;
+            }
+        };
         let Ok(mods) = parse_tla_all(&src) else { continue };
         if let Some(pos) = mods.iter().position(|m| m.name == mod_name) {
             let mut mods = mods;
@@ -442,31 +521,34 @@ fn load_instance_module(
     parent_name: &str,
     dir: &Path,
     visited: &mut HashSet<PathBuf>,
+    observer: &mut Option<&mut dyn MigrateObserver>,
 ) -> Result<TlaModule, String> {
-    if let Some(sub_path) = find_module_file(inst_module, dir) {
+    if let Some(sub_path) = find_module_file(inst_module, dir, observer) {
         let sub_canon =
             sub_path.canonicalize().map_err(|e| format!("{}: {e}", sub_path.display()))?;
         if !visited.insert(sub_canon.clone()) {
             return Err(format!("cyclic INSTANCE {inst_module}"));
         }
-        let sub_graph = load_module_graph(&sub_path)?;
+        let sub_graph = load_module_graph_with_observer(&sub_path, observer)?;
         if sub_graph.last().is_none_or(|m| m.name != inst_module) {
             return Err(format!("{} does not declare module {inst_module}", sub_path.display()));
         }
         let mut m = merge_extended_modules(sub_graph);
-        expand_aliased_instances_rec(&mut m, sub_path.parent().unwrap_or(dir), visited)?;
+        expand_aliased_instances_rec(&mut m, sub_path.parent().unwrap_or(dir), visited, observer)?;
         visited.remove(&sub_canon);
         Ok(m)
-    } else if let Some((found_mod, mut rest_inline)) = find_inline_module_in_dir(inst_module, dir) {
+    } else if let Some((found_mod, mut rest_inline)) =
+        find_inline_module_in_dir(inst_module, dir, observer)
+    {
         let marker = dir.join(format!("__inline__{inst_module}"));
         if !visited.insert(marker.clone()) {
             return Err(format!("cyclic INSTANCE {inst_module}"));
         }
         let mut v = HashSet::new();
         let mut ord = Vec::new();
-        load_module_deps(found_mod, dir, &mut v, &mut ord, &mut rest_inline)?;
+        load_module_deps(found_mod, dir, &mut v, &mut ord, &mut rest_inline, observer)?;
         let mut m = merge_extended_modules(ord);
-        expand_aliased_instances_rec(&mut m, dir, visited)?;
+        expand_aliased_instances_rec(&mut m, dir, visited, observer)?;
         visited.remove(&marker);
         Ok(m)
     } else {
@@ -656,6 +738,7 @@ fn expand_let_instances_in_expr(
     parent_defs: &HashSet<String>,
     dir: &Path,
     visited: &mut HashSet<PathBuf>,
+    observer: &mut Option<&mut dyn MigrateObserver>,
 ) -> Result<Expr, String> {
     if let ExprKind::Let { defs, body } = &expr.kind {
         let mut alias_renames: HashMap<(String, String), String> = HashMap::new();
@@ -681,6 +764,7 @@ fn expand_let_instances_in_expr(
                 parent_defs,
                 dir,
                 visited,
+                observer,
             )?;
 
             let mut updated_ld = ld.clone();
@@ -690,7 +774,7 @@ fn expand_let_instances_in_expr(
                 if is_stdlib_module(&inst.module) {
                     continue;
                 }
-                let sub = load_instance_module(&inst.module, parent_name, dir, visited)?;
+                let sub = load_instance_module(&inst.module, parent_name, dir, visited, observer)?;
                 let expanded = expand_single_instance(
                     &inst,
                     &sub,
@@ -727,6 +811,7 @@ fn expand_let_instances_in_expr(
             parent_defs,
             dir,
             visited,
+            observer,
         )?;
 
         let final_defs = if had_instance {
@@ -778,6 +863,7 @@ fn expand_let_instances_in_expr(
             parent_defs,
             dir,
             visited,
+            observer,
         ) {
             Ok(e) => e,
             Err(e) => {
@@ -794,14 +880,23 @@ fn expand_let_instances_in_expr(
 /// from `dir` (or sibling subdirectories under `dir.parent()`), substituting `WITH` bindings,
 /// prefixing its definitions as `{Alias}_{Op}`, and rewriting `Alias!Op` references.
 pub fn expand_aliased_instances(merged: &mut TlaModule, dir: &Path) -> Result<(), String> {
+    expand_aliased_instances_with_observer(merged, dir, &mut None)
+}
+
+pub(crate) fn expand_aliased_instances_with_observer(
+    merged: &mut TlaModule,
+    dir: &Path,
+    observer: &mut Option<&mut dyn MigrateObserver>,
+) -> Result<(), String> {
     let mut visited = HashSet::new();
-    expand_aliased_instances_rec(merged, dir, &mut visited)
+    expand_aliased_instances_rec(merged, dir, &mut visited, observer)
 }
 
 fn expand_aliased_instances_rec(
     merged: &mut TlaModule,
     dir: &Path,
     visited: &mut HashSet<PathBuf>,
+    observer: &mut Option<&mut dyn MigrateObserver>,
 ) -> Result<(), String> {
     let instances = merged.instances.clone();
     let parent_consts: HashSet<String> = merged.constants.iter().map(|c| c.name.clone()).collect();
@@ -820,7 +915,7 @@ fn expand_aliased_instances_rec(
         if inst.alias.is_none() && inst.substitutions.is_empty() && inst.params.is_empty() {
             continue;
         }
-        let sub = load_instance_module(&inst.module, &merged.name, dir, visited)?;
+        let sub = load_instance_module(&inst.module, &merged.name, dir, visited, observer)?;
         let expanded = expand_single_instance(
             inst,
             &sub,
@@ -865,6 +960,7 @@ fn expand_aliased_instances_rec(
             &all_parent_defs,
             dir,
             visited,
+            observer,
         )?;
     }
     for a in &mut merged.assumes {
@@ -876,6 +972,7 @@ fn expand_aliased_instances_rec(
             &all_parent_defs,
             dir,
             visited,
+            observer,
         )?;
     }
 
@@ -2342,26 +2439,56 @@ pub(super) fn map_expr_children_mut<F: FnMut(&Expr) -> Expr>(expr: &Expr, f: &mu
     Expr::new(kind, sp)
 }
 
-fn find_module_file(mod_name: &str, dir: &Path) -> Option<PathBuf> {
+fn probe_exists(path: &Path, observer: &mut Option<&mut dyn MigrateObserver>) -> bool {
+    match std::fs::metadata(path) {
+        Ok(_) => true,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            if let Some(obs) = observer.as_deref_mut() {
+                obs.on_missing_probe(path);
+            }
+            false
+        }
+        Err(_) => {
+            if let Some(obs) = observer.as_deref_mut() {
+                obs.on_incomplete_observation();
+            }
+            false
+        }
+    }
+}
+
+fn find_module_file(
+    mod_name: &str,
+    dir: &Path,
+    observer: &mut Option<&mut dyn MigrateObserver>,
+) -> Option<PathBuf> {
     let direct = dir.join(format!("{mod_name}.tla"));
-    if direct.exists() {
+    if probe_exists(&direct, observer) {
         return Some(direct);
     }
     if let Some(parent) = dir.parent() {
         let up = parent.join(format!("{mod_name}.tla"));
-        if up.exists() {
+        if probe_exists(&up, observer) {
             return Some(up);
         }
         if let Some(gp) = parent.parent() {
             let up2 = gp.join(format!("{mod_name}.tla"));
-            if up2.exists() {
+            if probe_exists(&up2, observer) {
                 return Some(up2);
             }
         }
-        if let Ok(entries) = std::fs::read_dir(parent) {
-            for e in entries.flatten() {
-                let p = e.path().join(format!("{mod_name}.tla"));
-                if p.exists() {
+        if let Some(entries) = list_dir_sorted(parent, observer) {
+            for entry in entries {
+                if !entry.is_dir {
+                    continue;
+                }
+                let p = entry.path.join(format!("{mod_name}.tla"));
+                if probe_exists(&p, observer) {
                     return Some(p);
                 }
             }

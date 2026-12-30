@@ -9,6 +9,7 @@ mod configured_records;
 pub mod emit;
 pub mod export;
 pub mod infer;
+pub mod observe;
 pub mod parse;
 pub mod quint;
 
@@ -20,7 +21,8 @@ pub use export::{
     ExportOptions, ExportResult, ExportTarget, export_program, export_spock_file, export_spock_str,
 };
 pub use infer::{Diagnostic, TypeEnv};
-pub use quint::{migrate_quint_file, migrate_quint_str};
+pub use observe::MigrateObserver;
+pub use quint::{migrate_quint_file, migrate_quint_file_with_observer, migrate_quint_str};
 
 /// Migrate a single in-memory TLA+ source string and optional `.cfg` string into idiomatic Spock.
 pub fn migrate_str(
@@ -48,24 +50,61 @@ pub fn migrate_file(
     cfg_path: Option<&Path>,
     opts: &MigrateOptions,
 ) -> Result<MigrateResult, String> {
-    if tla_path.extension().and_then(|e| e.to_str()) == Some("qnt") {
-        return quint::migrate_quint_file(tla_path, opts);
+    migrate_file_inner(tla_path, cfg_path, opts, None)
+}
+
+/// Same as [`migrate_file`], reporting every file read, missing-path probe, and directory scan to
+/// `observer` so callers can track exact migration dependencies.
+pub fn migrate_file_with_observer(
+    tla_path: &Path,
+    cfg_path: Option<&Path>,
+    opts: &MigrateOptions,
+    observer: &mut dyn MigrateObserver,
+) -> Result<MigrateResult, String> {
+    migrate_file_inner(tla_path, cfg_path, opts, Some(observer))
+}
+
+fn migrate_file_inner(
+    tla_path: &Path,
+    cfg_path: Option<&Path>,
+    opts: &MigrateOptions,
+    mut observer: Option<&mut dyn MigrateObserver>,
+) -> Result<MigrateResult, String> {
+    if tla_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("qnt"))
+    {
+        return quint::migrate_quint_file_inner(tla_path, opts, observer);
     }
-    let modules = parse::load_module_graph(tla_path)?;
+    let modules = parse::load_module_graph_with_observer(tla_path, &mut observer)?;
     let mut merged = parse::merge_extended_modules(modules);
     let dir = tla_path.parent().unwrap_or_else(|| Path::new("."));
-    parse::expand_aliased_instances(&mut merged, dir)?;
+    parse::expand_aliased_instances_with_observer(&mut merged, dir, &mut observer)?;
 
-    let inferred_cfg = tla_path.with_extension("cfg");
     let cfg = if let Some(cp) = cfg_path {
         let s = std::fs::read_to_string(cp).map_err(|e| format!("{}: {e}", cp.display()))?;
-        cfg::parse_cfg(&s)?
-    } else if inferred_cfg.exists() {
-        let s = std::fs::read_to_string(&inferred_cfg)
-            .map_err(|e| format!("{}: {e}", inferred_cfg.display()))?;
+        if let Some(obs) = observer {
+            obs.on_file_read(cp, &s);
+        }
         cfg::parse_cfg(&s)?
     } else {
-        TlcConfig::default()
+        let inferred_cfg = tla_path.with_extension("cfg");
+        match std::fs::read_to_string(&inferred_cfg) {
+            Ok(s) => {
+                if let Some(obs) = observer {
+                    obs.on_file_read(&inferred_cfg, &s);
+                }
+                cfg::parse_cfg(&s)?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(obs) = observer {
+                    obs.on_missing_probe(&inferred_cfg);
+                }
+                TlcConfig::default()
+            }
+            Err(e) => return Err(format!("{}: {e}", inferred_cfg.display())),
+        }
     };
 
     cfg_checks::apply_overrides(&mut merged, &cfg)?;
