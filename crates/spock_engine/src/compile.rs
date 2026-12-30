@@ -1702,23 +1702,26 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         fn collect_bounds<'e>(
             cond: &'e Expr,
             target: LocalId,
+            hoist: &mut Hoist<'_>,
             upper: &mut Vec<&'e Expr>,
             lower: &mut Vec<&'e Expr>,
         ) -> bool {
             match &cond.kind {
                 ExprKind::Binary(BinOp::And, a, b) => {
-                    let ok_a = collect_bounds(a, target, upper, lower);
-                    let ok_b = collect_bounds(b, target, upper, lower);
+                    let ok_a = collect_bounds(a, target, hoist, upper, lower);
+                    let ok_b = collect_bounds(b, target, hoist, upper, lower);
                     ok_a && ok_b
                 }
                 ExprKind::Binary(BinOp::Subset, a, b) => {
                     if matches!(a.kind, ExprKind::Local(l) if l == target)
                         && !expr_uses_local(b, target)
+                        && !hoist.can_fail(b)
                     {
                         upper.push(b);
                         true
                     } else if matches!(b.kind, ExprKind::Local(l) if l == target)
                         && !expr_uses_local(a, target)
+                        && !hoist.can_fail(a)
                     {
                         lower.push(a);
                         true
@@ -1737,7 +1740,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         {
             let u0 = upper.len();
             let l0 = lower.len();
-            if collect_bounds(cond, local, &mut upper, &mut lower) {
+            if collect_bounds(cond, local, &mut self.hoist, &mut upper, &mut lower) {
                 cur = next;
             } else {
                 upper.truncate(u0);
@@ -1749,6 +1752,12 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             return Ok(None);
         }
         let mut d = self.expr(dom_expr, scope)?;
+        let it = self.code.iters;
+        self.code.iters += 1;
+        // Preserve `dom_expr.subsets()` cardinality-limit errors before shrinking `d`.
+        let outer = std::mem::replace(&mut self.span, subsets_span);
+        self.emit(Inst::IterSubsets { it, src: d });
+        self.span = outer;
         for hi in upper {
             let hi_r = self.expr(hi, scope)?;
             d = self.op2(Op2::Intersect, d, hi_r);
@@ -1769,8 +1778,6 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         } else {
             d
         };
-        let it = self.code.iters;
-        self.code.iters += 1;
         let outer = std::mem::replace(&mut self.span, subsets_span);
         self.emit(Inst::IterSubsets { it, src: stream_src });
         self.span = outer;
@@ -2683,7 +2690,14 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     && let Some(op1) = match_choose_extremum(*local, set_expr, body, self.p)
                 {
                     let s = self.expr(set_expr, scope)?;
-                    return Ok(self.op1(op1, s));
+                    let empty = self.konst(Word::EMPTY_SET);
+                    let is_empty = self.op2(Op2::Eq, s, empty);
+                    let nonempty = self.label();
+                    self.emit(Inst::Test { cond: is_empty, when: false, to: nonempty });
+                    self.fail("choose found no element for which its condition holds");
+                    self.place(nonempty);
+                    let dom = self.set_dom_of(set_expr.ty);
+                    return Ok(self.op1_hint(op1, s, dom));
                 }
                 let dst = self.reg();
                 let found = self.label();
@@ -3767,7 +3781,6 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         };
         let op2 = match bin_op {
             BinOp::Add => Op2::Add,
-            BinOp::Mul => Op2::Mul,
             BinOp::Union => Op2::Union,
             BinOp::Intersect => Op2::Intersect,
             _ => return Ok(None),
@@ -3799,6 +3812,22 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         } else {
             return Ok(None);
         };
+        // Checked signed `Add` is only overflow-associative across left- vs right-fold when
+        // every summand (including `base`) is guaranteed non-negative; `Union` and `Intersect`
+        // are always associative and infallible. Also require infallible `base`/`term` so
+        // evaluating `base` first and `term` forward never reorders errors, and skip inside
+        // recursive subroutines where ambient call depth could trigger `MAX_DEPTH` earlier.
+        if self.in_fn || self.hoist.can_fail(base_expr.as_ref()) || self.hoist.can_fail(term_expr) {
+            return Ok(None);
+        }
+        if op2 == Op2::Add {
+            let is_nonneg = |e: &Expr| {
+                matches!(self.p.ty(e.ty), Type::Nat) || self.known_int(e).is_some_and(|n| n >= 0)
+            };
+            if !is_nonneg(base_expr.as_ref()) || !is_nonneg(term_expr) {
+                return Ok(None);
+            }
+        }
         let mut ok = true;
         let check = |e: &Expr, ok: &mut bool| {
             e.visit(&mut |n| {
@@ -3823,12 +3852,19 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             }
             sub.set(LocalId(i as u32), Bind::Reg(r));
         }
+        let s_dom = self.set_dom_of(args[s_idx].ty);
+        let len_r = self.op1_hint(Op1::Len, s_reg, s_dom);
+        let max_depth = self.konst(Word::int(crate::vm::MAX_DEPTH as i32));
+        let too_deep = self.op2(Op2::Ge, len_r, max_depth);
+        let depth_ok = self.label();
+        self.emit(Inst::Test { cond: too_deep, when: false, to: depth_ok });
+        self.fail(&format!("a recursion deeper than {} calls", crate::vm::MAX_DEPTH));
+        self.place(depth_ok);
         let base_r = self.expr(base_expr.as_ref(), &mut sub)?;
         let acc = self.reg();
         self.emit(Inst::Move { dst: acc, src: base_r });
         let it = self.code.iters;
         self.code.iters += 1;
-        let s_dom = self.set_dom_of(args[s_idx].ty);
         self.emit(Inst::IterStart { it, src: s_reg });
         self.hint_last(s_dom);
         let (top, done) = (self.label(), self.label());
@@ -4468,10 +4504,13 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         let mark = self.reg();
         let done = self.label();
         self.emit(Inst::StackMark { dst: mark });
+        let saved_splits = std::mem::replace(&mut self.splits, false);
         self.actions.push(Frame { action, args: Vec::new(), names: false });
         let body = self.body(action);
-        self.step(&body, &mut inner, Yield::Flag { reg, mark, done, test: None })?;
+        let res = self.step(&body, &mut inner, Yield::Flag { reg, mark, done, test: None });
         self.actions.pop();
+        self.splits = saved_splits;
+        res?;
         self.place(done);
         Ok(reg)
     }
