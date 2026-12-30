@@ -6,10 +6,14 @@ pub mod canonical;
 pub mod format;
 pub mod isomorphism;
 pub mod load;
+pub mod migrate_cache;
 pub mod structural;
 pub mod witness;
 
-use std::path::Path;
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 use serde::{Deserialize, Serialize};
 use spock_engine::{ExploredGraph, GraphOptions, explore_graph};
@@ -24,9 +28,10 @@ use crate::{
     canonical::{CommonFields, project_labels},
     isomorphism::{IsoResult, check_isomorphism},
     load::{
-        InspectedSide, LoadedSource, git_changed_specs, git_repo_root, load_side_from_disk,
-        load_side_from_git, lower_model, pair_models, resolve_git_base,
+        InspectedSide, LoadedSource, git_changed_specs, git_repo_root, load_side_from_disk_cached,
+        load_side_from_git_cached, lower_model, pair_models, resolve_git_base,
     },
+    migrate_cache::LazyMigrateCache,
     witness::{
         compare_properties, evaluate_properties, find_observable_trace_witness,
         find_structural_trace_witness, format_trace,
@@ -51,6 +56,11 @@ pub struct DiffOptions {
     pub structural_only: bool,
     /// Optional model name filter.
     pub model: Option<String>,
+    /// Bypass the on-disk TLA+/Quint migration cache (disables both reads and writes).
+    pub no_cache: bool,
+    /// Optional override for the base cache directory (defaults to `$SPOCK_CACHE_DIR` or platform
+    /// cache directory).
+    pub cache_dir: Option<PathBuf>,
 }
 
 impl Default for DiffOptions {
@@ -60,8 +70,72 @@ impl Default for DiffOptions {
             depth: None,
             structural_only: false,
             model: None,
+            no_cache: false,
+            cache_dir: None,
         }
     }
+}
+
+/// Cache outcome for loading/migrating one side of a diff.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MigrationCacheStatus {
+    /// Native `.spock` or absent side; no migration was required.
+    #[default]
+    NotApplicable,
+    /// Migrated output served from the content-addressed migration cache.
+    Hit,
+    /// Cache miss: migrated freshly (and committed to the cache when cacheable).
+    Miss,
+    /// Cache bypassed via `--no-cache` or `SPOCK_NO_CACHE=1`.
+    Bypassed,
+}
+
+impl MigrationCacheStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MigrationCacheStatus::NotApplicable => "n/a",
+            MigrationCacheStatus::Hit => "hit",
+            MigrationCacheStatus::Miss => "miss",
+            MigrationCacheStatus::Bypassed => "bypassed",
+        }
+    }
+}
+
+/// Phase timing for loading (and optionally migrating) one side.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SideLoadTiming {
+    pub path: String,
+    pub cache_status: MigrationCacheStatus,
+    pub migrate_duration: Duration,
+    pub total_load_duration: Duration,
+}
+
+/// Phase timings for one compared model pair.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelPairTiming {
+    pub model_a: Option<String>,
+    pub model_b: Option<String>,
+    pub lower_duration: Duration,
+    pub explore_a_duration: Duration,
+    pub explore_b_duration: Duration,
+    pub compare_duration: Duration,
+}
+
+/// End-to-end phase timings for a `spock diff` invocation (printed on `stderr` when
+/// `SPOCK_TIMINGS=1` is set).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiffTimings {
+    pub side_a_loads: Vec<SideLoadTiming>,
+    pub side_b_loads: Vec<SideLoadTiming>,
+    pub pairs: Vec<ModelPairTiming>,
+    pub total_duration: Duration,
+}
+
+/// Combined reports and phase timings returned by `diff_*_with_timings`.
+#[derive(Clone, Debug)]
+pub struct DiffOutput {
+    pub reports: Vec<DiffReport>,
+    pub timings: DiffTimings,
 }
 
 /// Identifies one side in a JSON `DiffReport`.
@@ -184,6 +258,18 @@ pub fn diff_programs(
     prog_b: &Program,
     options: &DiffOptions,
 ) -> DiffReport {
+    let mut timing = ModelPairTiming::default();
+    diff_programs_timed(info_a, prog_a, info_b, prog_b, options, &mut timing)
+}
+
+fn diff_programs_timed(
+    info_a: SideInfo,
+    prog_a: &Program,
+    info_b: SideInfo,
+    prog_b: &Program,
+    options: &DiffOptions,
+    timing: &mut ModelPairTiming,
+) -> DiffReport {
     let structural = structural::structural_diff(prog_a, prog_b);
     let mut notes = Vec::new();
 
@@ -207,9 +293,14 @@ pub fn diff_programs(
         ..Default::default()
     };
 
+    let t_exp_a = Instant::now();
     let ga = match explore_graph(prog_a, &graph_opts) {
-        Ok(g) => g,
+        Ok(g) => {
+            timing.explore_a_duration = t_exp_a.elapsed();
+            g
+        }
         Err(err) => {
+            timing.explore_a_duration = t_exp_a.elapsed();
             notes.push(format!("error exploring side a: {err}"));
             return DiffReport {
                 a: info_a,
@@ -224,9 +315,14 @@ pub fn diff_programs(
         }
     };
 
+    let t_exp_b = Instant::now();
     let gb = match explore_graph(prog_b, &graph_opts) {
-        Ok(g) => g,
+        Ok(g) => {
+            timing.explore_b_duration = t_exp_b.elapsed();
+            g
+        }
         Err(err) => {
+            timing.explore_b_duration = t_exp_b.elapsed();
             notes.push(format!("error exploring side b: {err}"));
             return DiffReport {
                 a: info_a,
@@ -241,6 +337,34 @@ pub fn diff_programs(
         }
     };
 
+    let t_cmp = Instant::now();
+    let report = compare_explored_graphs(
+        CompareSide { info: info_a, program: prog_a, graph: &ga },
+        CompareSide { info: info_b, program: prog_b, graph: &gb },
+        options,
+        structural,
+        notes,
+    );
+    timing.compare_duration = t_cmp.elapsed();
+    report
+}
+
+struct CompareSide<'a> {
+    info: SideInfo,
+    program: &'a Program,
+    graph: &'a ExploredGraph,
+}
+
+fn compare_explored_graphs(
+    a: CompareSide<'_>,
+    b: CompareSide<'_>,
+    options: &DiffOptions,
+    structural: StructuralDiff,
+    mut notes: Vec<String>,
+) -> DiffReport {
+    let CompareSide { info: info_a, program: prog_a, graph: ga } = a;
+    let CompareSide { info: info_b, program: prog_b, graph: gb } = b;
+
     if let Some(reason) = &ga.truncation_reason {
         notes.push(format!("side a truncated: {reason}"));
     }
@@ -249,11 +373,11 @@ pub fn diff_programs(
     }
 
     let behaviour =
-        BehaviourDiff { a: BehaviourSide::from_graph(&ga), b: BehaviourSide::from_graph(&gb) };
+        BehaviourDiff { a: BehaviourSide::from_graph(ga), b: BehaviourSide::from_graph(gb) };
 
     // Per-property verdict table (recorded even when exploration stopped early).
-    let props_a = evaluate_properties(prog_a, &ga, options.max_states);
-    let props_b = evaluate_properties(prog_b, &gb, options.max_states);
+    let props_a = evaluate_properties(prog_a, ga, options.max_states);
+    let props_b = evaluate_properties(prog_b, gb, options.max_states);
     let (properties, prop_witness) = compare_properties(&props_a, &props_b);
 
     // If either side stopped due to a post-violation runtime evaluation error, exploration is
@@ -291,7 +415,7 @@ pub fn diff_programs(
 
     let common = CommonFields::compute(prog_a, prog_b);
     let projected = if !common.is_empty() {
-        Some(project_labels(&common, prog_a, &ga, prog_b, &gb))
+        Some(project_labels(&common, prog_a, ga, prog_b, gb))
     } else {
         None
     };
@@ -305,7 +429,7 @@ pub fn diff_programs(
             .as_ref()
             .filter(|_| common.exact_schema_match)
             .map(|p| (p.a_labels.as_slice(), p.b_labels.as_slice()));
-        match check_isomorphism(&ga, &gb, exact_labels) {
+        match check_isomorphism(ga, gb, exact_labels) {
             IsoResult::Isomorphic { exact_states } => {
                 if !exact_states {
                     notes.push("proven transition-system isomorphism up to field/value renaming".into());
@@ -330,8 +454,8 @@ pub fn diff_programs(
         // 2. Proven observable bisimulation / completed simulation (when common fields exist).
         if let Some(proj) = &projected {
             match check_bisimulation(
-                &ga,
-                &gb,
+                ga,
+                gb,
                 Some((&proj.a_labels, &proj.b_labels, &proj.label_predicates)),
             ) {
                 BisimResult::Bisimilar => {
@@ -364,15 +488,15 @@ pub fn diff_programs(
             }
 
             let a_refines_b = check_completed_simulation(
-                &ga,
-                &gb,
+                ga,
+                gb,
                 &proj.a_labels,
                 &proj.b_labels,
                 common.a_has_extra_fields,
             );
             let b_refines_a = check_completed_simulation(
-                &gb,
-                &ga,
+                gb,
+                ga,
                 &proj.b_labels,
                 &proj.a_labels,
                 common.b_has_extra_fields,
@@ -418,9 +542,9 @@ pub fn diff_programs(
     // 3. Sound witness search for Differs (works under truncation too when within complete_depth).
     if let Some(proj) = &projected {
         let w_a =
-            find_observable_trace_witness(prog_a, &ga, &proj.a_labels, &gb, &proj.b_labels, "a");
+            find_observable_trace_witness(prog_a, ga, &proj.a_labels, gb, &proj.b_labels, "a");
         let w_b =
-            find_observable_trace_witness(prog_b, &gb, &proj.b_labels, &ga, &proj.a_labels, "b");
+            find_observable_trace_witness(prog_b, gb, &proj.b_labels, ga, &proj.a_labels, "b");
         let best = match (w_a, w_b) {
             (Some(wa), Some(wb)) => {
                 let la = match &wa {
@@ -452,7 +576,7 @@ pub fn diff_programs(
     }
 
     // 4. Renaming-invariant structural trace witness (complete graphs only).
-    if let Some(witness) = find_structural_trace_witness(prog_a, &ga, prog_b, &gb) {
+    if let Some(witness) = find_structural_trace_witness(prog_a, ga, prog_b, gb) {
         return DiffReport {
             a: info_a,
             b: info_b,
@@ -482,7 +606,7 @@ pub fn diff_programs(
     if both_complete
         && projected.is_none()
         && let BisimResult::NotBisimilar { distinguishing: Some(hml) } =
-            check_bisimulation(&ga, &gb, None)
+            check_bisimulation(ga, gb, None)
     {
         notes.push("distinguished by verified Hennessy-Milner modal formula".into());
         return DiffReport {
@@ -514,7 +638,7 @@ pub fn diff_programs(
                 .as_ref()
                 .filter(|_| common.exact_schema_match)
                 .map(|p| (p.a_labels.as_slice(), p.b_labels.as_slice()));
-            if matches!(check_isomorphism(&ga, &gb, exact_labels), IsoResult::Isomorphic { .. }) {
+            if matches!(check_isomorphism(ga, gb, exact_labels), IsoResult::Isomorphic { .. }) {
                 notes.push(format!(
                     "explored prefixes ({} states each) are isomorphic up to renaming; verdict stays unknown — raise --max-states to prove",
                     ga.state_count()
@@ -548,6 +672,16 @@ pub fn diff_inspected_sides(
     b: &InspectedSide,
     options: &DiffOptions,
 ) -> Vec<DiffReport> {
+    let mut pair_timings = Vec::new();
+    diff_inspected_sides_timed(a, b, options, &mut pair_timings)
+}
+
+fn diff_inspected_sides_timed(
+    a: &InspectedSide,
+    b: &InspectedSide,
+    options: &DiffOptions,
+    pair_timings: &mut Vec<ModelPairTiming>,
+) -> Vec<DiffReport> {
     let pairs = match pair_models(a, b, options.model.as_deref()) {
         Ok(p) => p,
         Err(err) => {
@@ -572,6 +706,11 @@ pub fn diff_inspected_sides(
 
         match (ma, mb) {
             (Some(name_a), Some(name_b)) => {
+                let mut timing = ModelPairTiming {
+                    model_a: Some(name_a.clone()),
+                    model_b: Some(name_b.clone()),
+                    ..ModelPairTiming::default()
+                };
                 let info_a = SideInfo {
                     path: a.path.clone(),
                     cfg: a.cfg.clone(),
@@ -582,12 +721,20 @@ pub fn diff_inspected_sides(
                     cfg: b.cfg.clone(),
                     model: Some(name_b.clone()),
                 };
+                let t_lower = Instant::now();
                 let loaded_a = lower_model(a, Some(&name_a));
                 let loaded_b = lower_model(b, Some(&name_b));
+                timing.lower_duration = t_lower.elapsed();
                 match (loaded_a, loaded_b) {
                     (Ok(la), Ok(lb)) => {
-                        let mut rep =
-                            diff_programs(info_a, &la.program, info_b, &lb.program, options);
+                        let mut rep = diff_programs_timed(
+                            info_a,
+                            &la.program,
+                            info_b,
+                            &lb.program,
+                            options,
+                            &mut timing,
+                        );
                         if !base_notes.is_empty() {
                             base_notes.extend(rep.notes);
                             rep.notes = base_notes;
@@ -608,12 +755,26 @@ pub fn diff_inspected_sides(
                         reports.push(error_report(info_a, info_b, base_notes));
                     }
                 }
+                pair_timings.push(timing);
             }
             (Some(name_a), None) => {
-                reports.push(diff_one_sided(a, &name_a, b, true, options, base_notes));
+                let mut timing = ModelPairTiming {
+                    model_a: Some(name_a.clone()),
+                    model_b: None,
+                    ..ModelPairTiming::default()
+                };
+                reports.push(diff_one_sided(a, &name_a, b, true, options, base_notes, &mut timing));
+                pair_timings.push(timing);
             }
             (None, Some(name_b)) => {
-                reports.push(diff_one_sided(b, &name_b, a, false, options, base_notes));
+                let mut timing = ModelPairTiming {
+                    model_a: None,
+                    model_b: Some(name_b.clone()),
+                    ..ModelPairTiming::default()
+                };
+                reports
+                    .push(diff_one_sided(b, &name_b, a, false, options, base_notes, &mut timing));
+                pair_timings.push(timing);
             }
             (None, None) => {}
         }
@@ -629,6 +790,7 @@ fn diff_one_sided(
     present_is_a: bool,
     options: &DiffOptions,
     mut notes: Vec<String>,
+    timing: &mut ModelPairTiming,
 ) -> DiffReport {
     let present_info = SideInfo {
         path: present.path.clone(),
@@ -640,9 +802,14 @@ fn diff_one_sided(
     let (info_a, info_b) =
         if present_is_a { (present_info, absent_info) } else { (absent_info, present_info) };
 
+    let t_lower = Instant::now();
     let loaded = match lower_model(present, Some(model_name)) {
-        Ok(l) => l,
+        Ok(l) => {
+            timing.lower_duration = t_lower.elapsed();
+            l
+        }
         Err(err) => {
+            timing.lower_duration = t_lower.elapsed();
             notes.push(format!("failed to load model `{model_name}`: {err}"));
             return error_report(info_a, info_b, notes);
         }
@@ -679,14 +846,28 @@ fn diff_one_sided(
         max_depth: options.depth,
         ..Default::default()
     };
+    let t_exp = Instant::now();
     let g = match explore_graph(&loaded.program, &graph_opts) {
-        Ok(g) => g,
+        Ok(g) => {
+            if present_is_a {
+                timing.explore_a_duration = t_exp.elapsed();
+            } else {
+                timing.explore_b_duration = t_exp.elapsed();
+            }
+            g
+        }
         Err(err) => {
+            if present_is_a {
+                timing.explore_a_duration = t_exp.elapsed();
+            } else {
+                timing.explore_b_duration = t_exp.elapsed();
+            }
             notes.push(format!("error exploring `{model_name}`: {err}"));
             return error_report(info_a, info_b, notes);
         }
     };
 
+    let t_cmp = Instant::now();
     let present_beh = BehaviourSide::from_graph(&g);
     let empty_beh = BehaviourSide::default();
     let behaviour = if present_is_a {
@@ -695,7 +876,7 @@ fn diff_one_sided(
         BehaviourDiff { a: empty_beh, b: present_beh }
     };
 
-    if g.initial_count > 0 {
+    let report = if g.initial_count > 0 {
         let side = if present_is_a { "a" } else { "b" };
         let trace = format_trace(&loaded.program, &g, &[0]);
         DiffReport {
@@ -731,7 +912,9 @@ fn diff_one_sided(
             properties: Vec::new(),
             notes,
         }
-    }
+    };
+    timing.compare_duration = t_cmp.elapsed();
+    report
 }
 
 fn error_report(a: SideInfo, b: SideInfo, notes: Vec<String>) -> DiffReport {
@@ -755,9 +938,34 @@ pub fn diff_pair_paths(
     cfg_b: Option<&Path>,
     options: &DiffOptions,
 ) -> Vec<DiffReport> {
-    let side_a = load_side_from_disk(path_a, cfg_a);
-    let side_b = load_side_from_disk(path_b, cfg_b);
-    diff_inspected_sides(&side_a, &side_b, options)
+    diff_pair_paths_with_timings(path_a, cfg_a, path_b, cfg_b, options).reports
+}
+
+/// Pair mode entry point returning both [`DiffReport`]s and per-phase [`DiffTimings`].
+pub fn diff_pair_paths_with_timings(
+    path_a: &Path,
+    cfg_a: Option<&Path>,
+    path_b: &Path,
+    cfg_b: Option<&Path>,
+    options: &DiffOptions,
+) -> DiffOutput {
+    let total_start = Instant::now();
+    let mut cache = LazyMigrateCache::new(options.no_cache, options.cache_dir.as_deref());
+    let loaded_a = load_side_from_disk_cached(path_a, cfg_a, &mut cache);
+    let loaded_b = load_side_from_disk_cached(path_b, cfg_b, &mut cache);
+    // Flush newly cached migration entries before exploring so concurrent readers see them.
+    drop(cache);
+
+    let mut timings = DiffTimings {
+        side_a_loads: vec![loaded_a.timing],
+        side_b_loads: vec![loaded_b.timing],
+        pairs: Vec::new(),
+        total_duration: Duration::ZERO,
+    };
+    let reports =
+        diff_inspected_sides_timed(&loaded_a.side, &loaded_b.side, options, &mut timings.pairs);
+    timings.total_duration = total_start.elapsed();
+    DiffOutput { reports, timings }
 }
 
 /// Git mode entry point: discovers all changed spec files in the git repo containing `dir`
@@ -767,41 +975,71 @@ pub fn diff_git(
     base: Option<&str>,
     options: &DiffOptions,
 ) -> Result<Vec<DiffReport>, String> {
+    diff_git_with_timings(dir, base, options).map(|out| out.reports)
+}
+
+/// Git mode entry point returning both [`DiffReport`]s and per-phase [`DiffTimings`].
+pub fn diff_git_with_timings(
+    dir: &Path,
+    base: Option<&str>,
+    options: &DiffOptions,
+) -> Result<DiffOutput, String> {
+    let total_start = Instant::now();
     let repo_root = git_repo_root(dir)?;
     let rev = resolve_git_base(&repo_root, base)?;
     let changed = git_changed_specs(&repo_root, &rev)?;
 
+    let mut cache = LazyMigrateCache::new(options.no_cache, options.cache_dir.as_deref());
+    let mut timings = DiffTimings::default();
     let mut all_reports = Vec::new();
     for rel in changed {
-        let side_a = load_side_from_git(&repo_root, &rev, &rel);
+        let loaded_a = load_side_from_git_cached(&repo_root, &rev, &rel, &mut cache);
         let worktree_path = repo_root.join(&rel);
-        let side_b = if worktree_path.exists() {
-            let mut s = load_side_from_disk(&worktree_path, None);
+        let loaded_b = if worktree_path.exists() {
+            let mut l = load_side_from_disk_cached(&worktree_path, None, &mut cache);
             // Use repo-relative display path for cleaner git-mode output.
-            s.path = rel.clone();
-            s
+            l.side.path = rel.clone();
+            l.timing.path = rel.clone();
+            l
         } else {
-            InspectedSide {
-                path: rel.clone(),
-                cfg: None,
-                is_tla: rel.ends_with(".tla"),
-                notes: vec!["file deleted in working tree".into()],
-                models: Ok(Vec::new()),
-                source: LoadedSource::Absent,
+            crate::load::LoadedSideWithTiming {
+                side: InspectedSide {
+                    path: rel.clone(),
+                    cfg: None,
+                    is_tla: rel.ends_with(".tla"),
+                    notes: vec!["file deleted in working tree".into()],
+                    models: Ok(Vec::new()),
+                    source: LoadedSource::Absent,
+                },
+                timing: SideLoadTiming {
+                    path: rel.clone(),
+                    cache_status: MigrationCacheStatus::NotApplicable,
+                    migrate_duration: Duration::ZERO,
+                    total_load_duration: Duration::ZERO,
+                },
             }
         };
 
+        timings.side_a_loads.push(loaded_a.timing);
+        timings.side_b_loads.push(loaded_b.timing);
+
         // Skip library-only `.spock` modules that declare no models on either side.
-        if matches!(&side_a.models, Ok(m) if m.is_empty())
-            && matches!(&side_b.models, Ok(m) if m.is_empty())
+        if matches!(&loaded_a.side.models, Ok(m) if m.is_empty())
+            && matches!(&loaded_b.side.models, Ok(m) if m.is_empty())
         {
             continue;
         }
 
-        all_reports.extend(diff_inspected_sides(&side_a, &side_b, options));
+        all_reports.extend(diff_inspected_sides_timed(
+            &loaded_a.side,
+            &loaded_b.side,
+            options,
+            &mut timings.pairs,
+        ));
     }
-
-    Ok(all_reports)
+    drop(cache);
+    timings.total_duration = total_start.elapsed();
+    Ok(DiffOutput { reports: all_reports, timings })
 }
 
 /// Convenience helper for in-memory `.spock` string comparison (primarily for tests).

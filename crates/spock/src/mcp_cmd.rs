@@ -505,6 +505,9 @@ struct DiffToolArgs {
     /// Structural diff only (skip behavioural transition-system exploration).
     #[serde(default)]
     structural: bool,
+    /// Bypass the on-disk TLA+/Quint migration cache.
+    #[serde(default)]
+    no_cache: bool,
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -1390,6 +1393,7 @@ impl SpockMcpServer {
             depth: args.depth,
             structural_only: args.structural,
             model: args.model.clone(),
+            no_cache: args.no_cache,
             ..Default::default()
         };
         if let Some(max_states) = args.max_states {
