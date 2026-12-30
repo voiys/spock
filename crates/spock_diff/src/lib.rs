@@ -20,7 +20,7 @@ pub use structural::{ActionChange, ActionsDiff, AddedRemovedDiff, NameChangeDiff
 pub use witness::{PropertyStatus, PropertyVerdict, Witness};
 
 use crate::{
-    bisim::{BisimResult, check_bisimulation, check_completed_simulation},
+    bisim::{BisimLabels, BisimResult, check_bisimulation, check_completed_simulation},
     canonical::{CommonFields, project_labels},
     isomorphism::{IsoResult, check_isomorphism},
     load::{
@@ -55,12 +55,7 @@ pub struct DiffOptions {
 
 impl Default for DiffOptions {
     fn default() -> Self {
-        Self {
-            max_states: DEFAULT_MAX_STATES,
-            depth: None,
-            structural_only: false,
-            model: None,
-        }
+        Self { max_states: DEFAULT_MAX_STATES, depth: None, structural_only: false, model: None }
     }
 }
 
@@ -128,11 +123,7 @@ impl Verdict {
 
 /// Worst exit code across a slice of `DiffReport`s (0 if empty).
 pub fn worst_exit_code(reports: &[DiffReport]) -> u8 {
-    reports
-        .iter()
-        .map(|r| r.verdict)
-        .max_by_key(|v| v.severity())
-        .map_or(0, Verdict::exit_code)
+    reports.iter().map(|r| r.verdict).max_by_key(|v| v.severity()).map_or(0, Verdict::exit_code)
 }
 
 /// Exact behavioural statistics for one explored side.
@@ -275,7 +266,9 @@ pub fn diff_programs(
     if let Some(pw) = prop_witness {
         if let Witness::Property { formula, side } = &pw {
             let other = if side == "a" { "b" } else { "a" };
-            notes.push(format!("property `{formula}` holds on side {side} and fails on side {other}"));
+            notes.push(format!(
+                "property `{formula}` holds on side {side} and fails on side {other}"
+            ));
         }
         return DiffReport {
             a: info_a,
@@ -308,7 +301,9 @@ pub fn diff_programs(
         match check_isomorphism(&ga, &gb, exact_labels) {
             IsoResult::Isomorphic { exact_states } => {
                 if !exact_states {
-                    notes.push("proven transition-system isomorphism up to field/value renaming".into());
+                    notes.push(
+                        "proven transition-system isomorphism up to field/value renaming".into(),
+                    );
                 }
                 return DiffReport {
                     a: info_a,
@@ -329,10 +324,16 @@ pub fn diff_programs(
 
         // 2. Proven observable bisimulation / completed simulation (when common fields exist).
         if let Some(proj) = &projected {
+            let render_label =
+                |id: u32| proj.render_predicate(id, &common, prog_a, &ga, prog_b, &gb);
             match check_bisimulation(
                 &ga,
                 &gb,
-                Some((&proj.a_labels, &proj.b_labels, &proj.label_predicates)),
+                Some(BisimLabels {
+                    a_labels: &proj.a_labels,
+                    b_labels: &proj.b_labels,
+                    render_label: &render_label,
+                }),
             ) {
                 BisimResult::Bisimilar => {
                     notes.push(format!(
@@ -491,10 +492,7 @@ pub fn diff_programs(
             verdict: Verdict::Differs,
             structural,
             behaviour: Some(behaviour),
-            witness: Some(Witness::Property {
-                formula: hml.formula,
-                side: hml.side.to_owned(),
-            }),
+            witness: Some(Witness::Property { formula: hml.formula, side: hml.side.to_owned() }),
             properties,
             notes,
         };
@@ -635,8 +633,7 @@ fn diff_one_sided(
         cfg: present.cfg.clone(),
         model: Some(model_name.to_owned()),
     };
-    let absent_info =
-        SideInfo { path: absent.path.clone(), cfg: absent.cfg.clone(), model: None };
+    let absent_info = SideInfo { path: absent.path.clone(), cfg: absent.cfg.clone(), model: None };
     let (info_a, info_b) =
         if present_is_a { (present_info, absent_info) } else { (absent_info, present_info) };
 
@@ -805,11 +802,7 @@ pub fn diff_git(
 }
 
 /// Convenience helper for in-memory `.spock` string comparison (primarily for tests).
-pub fn diff_spock_strs(
-    src_a: &str,
-    src_b: &str,
-    options: &DiffOptions,
-) -> Vec<DiffReport> {
+pub fn diff_spock_strs(src_a: &str, src_b: &str, options: &DiffOptions) -> Vec<DiffReport> {
     let make = |name: &str, src: &str| -> InspectedSide {
         let models = spock_syntax::parse(src)
             .map(|f| spock_types::models(&f))

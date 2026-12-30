@@ -44,38 +44,48 @@ pub enum HmlFormula {
     Diamond(Box<HmlFormula>),
 }
 
+/// Observable state labels and lazy predicate renderer passed to [`check_bisimulation`].
+pub struct BisimLabels<'a> {
+    pub a_labels: &'a [u32],
+    pub b_labels: &'a [u32],
+    pub render_label: &'a (dyn Fn(u32) -> String + 'a),
+}
+
 impl HmlFormula {
     pub fn show(&self, label_predicates: &[String]) -> String {
+        self.show_with(&|id| {
+            label_predicates.get(id as usize).cloned().unwrap_or_else(|| format!("label#{id}"))
+        })
+    }
+
+    pub fn show_with(&self, render_label: &dyn Fn(u32) -> String) -> String {
         match self {
             HmlFormula::True => "true".to_owned(),
             HmlFormula::False => "false".to_owned(),
-            HmlFormula::Label(id) => label_predicates
-                .get(*id as usize)
-                .cloned()
-                .unwrap_or_else(|| format!("label#{id}")),
+            HmlFormula::Label(id) => render_label(*id),
             HmlFormula::Deadlock => "[] false".to_owned(),
             HmlFormula::Not(inner) => match inner.as_ref() {
                 HmlFormula::Deadlock => "<> true".to_owned(),
-                HmlFormula::Not(double) => double.show(label_predicates),
-                other => format!("!({})", other.show(label_predicates)),
+                HmlFormula::Not(double) => double.show_with(render_label),
+                other => format!("!({})", other.show_with(render_label)),
             },
             HmlFormula::And(items) => {
                 if items.is_empty() {
                     return "true".to_owned();
                 }
                 if items.len() == 1 {
-                    return items[0].show(label_predicates);
+                    return items[0].show_with(render_label);
                 }
                 items
                     .iter()
-                    .map(|f| format!("({})", f.show(label_predicates)))
+                    .map(|f| format!("({})", f.show_with(render_label)))
                     .collect::<Vec<_>>()
                     .join(" && ")
             }
             HmlFormula::Diamond(inner) => match inner.as_ref() {
                 HmlFormula::True => "<> true".to_owned(),
                 HmlFormula::Deadlock => "<> ([] false)".to_owned(),
-                other => format!("<> ({})", other.show(label_predicates)),
+                other => format!("<> ({})", other.show_with(render_label)),
             },
         }
     }
@@ -92,9 +102,7 @@ pub fn eval_hml(g: &ExploredGraph, labels: Option<&[u32]>, formula: &HmlFormula)
             None => vec![false; n],
         },
         HmlFormula::Deadlock => (0..n).map(|u| g.successors(u).is_empty()).collect(),
-        HmlFormula::Not(inner) => {
-            eval_hml(g, labels, inner).into_iter().map(|b| !b).collect()
-        }
+        HmlFormula::Not(inner) => eval_hml(g, labels, inner).into_iter().map(|b| !b).collect(),
         HmlFormula::And(items) => {
             let mut res = vec![true; n];
             for item in items {
@@ -134,12 +142,12 @@ pub fn verify_hml_distinguisher(
 }
 
 /// Partition refinement (coarsest bisimulation) on the disjoint union `S_A ⊔ S_B`,
-/// parameterized by optional observable state labels (`Some((a_labels, b_labels, preds))` when
-/// common fields exist, or `None` for unlabeled deadlock-sensitive HML).
+/// parameterized by optional observable state labels (`Some(BisimLabels)` when common fields
+/// exist, or `None` for unlabeled deadlock-sensitive HML).
 pub fn check_bisimulation(
     a: &ExploredGraph,
     b: &ExploredGraph,
-    labels: Option<(&[u32], &[u32], &[String])>,
+    labels: Option<BisimLabels<'_>>,
 ) -> BisimResult {
     let na = a.state_count();
     let nb = b.state_count();
@@ -168,7 +176,7 @@ pub fn check_bisimulation(
     let mut block_formulas: Vec<HmlFormula> = Vec::new();
 
     for u in 0..total {
-        let lbl = labels.map(|(al, bl, _)| if u < na { al[u] } else { bl[u - na] });
+        let lbl = labels.as_ref().map(|l| if u < na { l.a_labels[u] } else { l.b_labels[u - na] });
         let is_dead = succs[u].is_empty();
         let bid = *init_map.entry((lbl, is_dead)).or_insert_with(|| {
             let id = block_formulas.len() as u32;
@@ -228,22 +236,24 @@ pub fn check_bisimulation(
 
     if a_init_blocks == b_init_blocks {
         // Independently verify that `block_of` is a valid bisimulation on A and B.
-        if verify_bisimulation(a, b, labels.map(|(al, bl, _)| (al, bl)), &block_of) {
+        if verify_bisimulation(a, b, labels.as_ref().map(|l| (l.a_labels, l.b_labels)), &block_of) {
             return BisimResult::Bisimilar;
         }
     }
 
     // Not bisimilar! Synthesize an independently verified HML distinguishing formula.
-    let preds: &[String] = labels.map(|(_, _, p)| p).unwrap_or(&[]);
-    let a_lbls = labels.map(|(al, _, _)| al);
-    let b_lbls = labels.map(|(_, bl, _)| bl);
+    let fallback_render = |id: u32| format!("label#{id}");
+    let render_label: &dyn Fn(u32) -> String =
+        labels.as_ref().map_or(&fallback_render, |l| l.render_label);
+    let a_lbls = labels.as_ref().map(|l| l.a_labels);
+    let b_lbls = labels.as_ref().map(|l| l.b_labels);
 
     let distinguishing = synthesize_hml_witness(
         a,
         b,
         a_lbls,
         b_lbls,
-        preds,
+        render_label,
         &succs,
         &block_formulas,
         &round_history,
@@ -308,7 +318,7 @@ fn synthesize_hml_witness(
     b: &ExploredGraph,
     a_lbls: Option<&[u32]>,
     b_lbls: Option<&[u32]>,
-    preds: &[String],
+    render_label: &dyn Fn(u32) -> String,
     succs: &[Vec<u32>],
     init_block_formulas: &[HmlFormula],
     round_history: &[(Vec<u32>, Vec<BTreeSet<u32>>)],
@@ -322,14 +332,14 @@ fn synthesize_hml_witness(
     let b_init_blocks: FxHashSet<u32> =
         (0..b.initial_count).map(|i| final_blocks[na + i]).collect();
 
-    let (target_u, opponent_inits): (usize, Vec<usize>) =
-        if let Some(i) = (0..a.initial_count).find(|&i| !b_init_blocks.contains(&final_blocks[i])) {
-            (i, (0..b.initial_count).map(|j| na + j).collect())
-        } else {
-            let j =
-                (0..b.initial_count).find(|&j| !a_init_blocks.contains(&final_blocks[na + j]))?;
-            (na + j, (0..a.initial_count).collect())
-        };
+    let (target_u, opponent_inits): (usize, Vec<usize>) = if let Some(i) =
+        (0..a.initial_count).find(|&i| !b_init_blocks.contains(&final_blocks[i]))
+    {
+        (i, (0..b.initial_count).map(|j| na + j).collect())
+    } else {
+        let j = (0..b.initial_count).find(|&j| !a_init_blocks.contains(&final_blocks[na + j]))?;
+        (na + j, (0..a.initial_count).collect())
+    };
 
     // Build a conjunction of pairwise distinguishers `dist(target_u, opp)` for each opponent
     // initial state `opp` (deduplicating by opponent's final block).
@@ -362,7 +372,7 @@ fn synthesize_hml_witness(
 
     // Independent model-checking verification on both graphs!
     let verified_side = verify_hml_distinguisher(a, b, a_lbls, b_lbls, &formula)?;
-    Some(HmlWitness { side: verified_side, formula: formula.show(preds) })
+    Some(HmlWitness { side: verified_side, formula: formula.show_with(render_label) })
 }
 
 /// Recursive Cleaveland-style distinguisher for two states `u` and `v` in different blocks:
@@ -381,8 +391,7 @@ fn distinguish_pair(
     }
 
     // Round 0 blocks (initial label + deadlock partition).
-    let init_blocks =
-        round_history.first().map(|(b, _)| b.as_slice()).unwrap_or(final_blocks);
+    let init_blocks = round_history.first().map(|(b, _)| b.as_slice()).unwrap_or(final_blocks);
     if init_blocks[u] != init_blocks[v] {
         return Some(init_block_formulas[init_blocks[u] as usize].clone());
     }
@@ -408,8 +417,7 @@ fn distinguish_pair(
     let v_succ_blocks: FxHashSet<u32> = succs[v].iter().map(|&w| prev_b[w as usize]).collect();
 
     // Case 1: `u` has a successor `u_prime` whose `prev_b` block is NOT reachable from `v`.
-    if let Some(&u_prime) =
-        succs[u].iter().find(|&&w| !v_succ_blocks.contains(&prev_b[w as usize]))
+    if let Some(&u_prime) = succs[u].iter().find(|&&w| !v_succ_blocks.contains(&prev_b[w as usize]))
     {
         let mut sub_conjuncts = Vec::new();
         let mut seen_vb = FxHashSet::default();
@@ -441,8 +449,7 @@ fn distinguish_pair(
 
     // Case 2: `v` has a successor `v_prime` whose `prev_b` block is NOT reachable from `u`.
     // Then `!(distinguish(v, u))` holds at `u` and fails at `v`!
-    if let Some(&v_prime) =
-        succs[v].iter().find(|&&w| !u_succ_blocks.contains(&prev_b[w as usize]))
+    if let Some(&v_prime) = succs[v].iter().find(|&&w| !u_succ_blocks.contains(&prev_b[w as usize]))
     {
         let mut sub_conjuncts = Vec::new();
         let mut seen_ub = FxHashSet::default();
@@ -547,7 +554,8 @@ pub fn check_completed_simulation(
                     let t_succs = dst.successors(t as usize);
                     !s_succs.iter().all(|&s_next| {
                         let s_next_u = s_next as usize;
-                        let matched_step = t_succs.iter().any(|&t_next| rel[s_next_u].contains(&t_next));
+                        let matched_step =
+                            t_succs.iter().any(|&t_next| rel[s_next_u].contains(&t_next));
                         if matched_step {
                             return true;
                         }
