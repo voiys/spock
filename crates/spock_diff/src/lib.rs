@@ -232,18 +232,22 @@ fn explore_both_sides(
     options: &DiffOptions,
 ) -> Result<ExploredSides, SideExploreError> {
     let total = options.effective_workers();
+    let sequential = || -> Result<ExploredSides, SideExploreError> {
+        let full_opts = GraphOptions { workers: total, ..base_opts.clone() };
+        let a = explore_graph(prog_a, &full_opts).map_err(SideExploreError::SideA)?;
+        let b = explore_graph(prog_b, &full_opts).map_err(SideExploreError::SideB)?;
+        Ok(ExploredSides { a, b })
+    };
+
     if total <= 1 {
-        let seq_opts = GraphOptions { workers: 1, ..base_opts.clone() };
-        let a = explore_graph(prog_a, &seq_opts).map_err(SideExploreError::SideA)?;
-        let b = explore_graph(prog_b, &seq_opts).map_err(SideExploreError::SideB)?;
-        return Ok(ExploredSides { a, b });
+        return sequential();
     }
 
     let budgets = options.side_worker_budgets();
     let opts_a = GraphOptions { workers: budgets.a, ..base_opts.clone() };
     let opts_b = GraphOptions { workers: budgets.b, ..base_opts.clone() };
 
-    let (res_a, res_b) = std::thread::scope(|s| {
+    std::thread::scope(|s| {
         let spawned = std::thread::Builder::new()
             .name("spock-diff-b".into())
             .spawn_scoped(s, || explore_graph(prog_b, &opts_b));
@@ -253,24 +257,14 @@ fn explore_both_sides(
                 let res_b = handle_b.join().unwrap_or_else(|_| {
                     Err("the engine panicked during graph exploration".to_owned())
                 });
-                (res_a, res_b)
+                // Enforce deterministic A-first error precedence regardless of thread completion order.
+                let a = res_a.map_err(SideExploreError::SideA)?;
+                let b = res_b.map_err(SideExploreError::SideB)?;
+                Ok(ExploredSides { a, b })
             }
-            Err(_) => {
-                let full_opts = GraphOptions { workers: total, ..base_opts.clone() };
-                let res_a = explore_graph(prog_a, &full_opts);
-                let res_b = match &res_a {
-                    Ok(_) => explore_graph(prog_b, &full_opts),
-                    Err(_) => Err(String::new()),
-                };
-                (res_a, res_b)
-            }
+            Err(_) => sequential(),
         }
-    });
-
-    // Enforce deterministic A-first error precedence regardless of thread completion order.
-    let a = res_a.map_err(SideExploreError::SideA)?;
-    let b = res_b.map_err(SideExploreError::SideB)?;
-    Ok(ExploredSides { a, b })
+    })
 }
 
 type EvaluatedProperties = BTreeMap<String, (String, PropertyStatus)>;
