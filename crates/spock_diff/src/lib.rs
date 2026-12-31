@@ -20,7 +20,10 @@ pub use structural::{ActionChange, ActionsDiff, AddedRemovedDiff, NameChangeDiff
 pub use witness::{PropertyStatus, PropertyVerdict, Witness};
 
 use crate::{
-    bisim::{BisimResult, check_bisimulation, check_completed_simulation},
+    bisim::{
+        BisimOutcome, BisimResult, NonBisimAnalysis, analyze_bisimulation, check_bisimulation,
+        check_completed_simulation,
+    },
     canonical::{CommonFields, project_labels},
     isomorphism::{IsoResult, check_isomorphism},
     load::{
@@ -297,7 +300,7 @@ pub fn diff_programs(
     };
 
     let both_complete = !ga.truncated && !gb.truncated;
-    let mut cached_bisim_witness: Option<Witness> = None;
+    let mut deferred_bisim: Option<Box<NonBisimAnalysis>> = None;
 
     // 1. Proven isomorphism -> Identical.
     if both_complete {
@@ -329,12 +332,8 @@ pub fn diff_programs(
 
         // 2. Proven observable bisimulation / completed simulation (when common fields exist).
         if let Some(proj) = &projected {
-            match check_bisimulation(
-                &ga,
-                &gb,
-                Some((&proj.a_labels, &proj.b_labels, &proj.label_predicates)),
-            ) {
-                BisimResult::Bisimilar => {
+            match analyze_bisimulation(&ga, &gb, Some((&proj.a_labels, &proj.b_labels))) {
+                BisimOutcome::Bisimilar => {
                     notes.push(format!(
                         "proven observable bisimulation over common field(s): {}",
                         common.names.join(", ")
@@ -350,15 +349,10 @@ pub fn diff_programs(
                         notes,
                     };
                 }
-                BisimResult::NotBisimilar { distinguishing } => {
-                    if let Some(hml) = distinguishing {
-                        cached_bisim_witness = Some(Witness::Property {
-                            formula: hml.formula,
-                            side: hml.side.to_owned(),
-                        });
-                    }
+                BisimOutcome::NotBisimilar(analysis) => {
+                    deferred_bisim = Some(analysis);
                 }
-                BisimResult::Unknown(reason) => {
+                BisimOutcome::Unknown(reason) => {
                     notes.push(format!("bisimulation undecided: {reason}"));
                 }
             }
@@ -465,8 +459,14 @@ pub fn diff_programs(
         };
     }
 
-    // 5. Verified distinguishing HML formula (labeled or unlabeled deadlock-sensitive).
-    if let Some(hml_witness) = cached_bisim_witness {
+    // 5. Verified distinguishing HML formula (lazily reconstructed only after trace search fails).
+    if let (Some(analysis), Some(proj)) = (deferred_bisim, &projected)
+        && let Some(hml) = analysis.synthesize_hml_witness(
+            &ga,
+            &gb,
+            Some((&proj.a_labels, &proj.b_labels, &proj.label_predicates)),
+        )
+    {
         notes.push("distinguished by verified Hennessy-Milner modal formula".into());
         return DiffReport {
             a: info_a,
@@ -474,7 +474,7 @@ pub fn diff_programs(
             verdict: Verdict::Differs,
             structural,
             behaviour: Some(behaviour),
-            witness: Some(hml_witness),
+            witness: Some(Witness::Property { formula: hml.formula, side: hml.side.to_owned() }),
             properties,
             notes,
         };
