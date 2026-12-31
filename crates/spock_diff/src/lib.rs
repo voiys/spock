@@ -21,8 +21,8 @@ pub use witness::{PropertyStatus, PropertyVerdict, Witness};
 
 use crate::{
     bisim::{
-        BisimOutcome, BisimResult, NonBisimAnalysis, analyze_bisimulation, check_bisimulation,
-        check_completed_simulation, check_completed_simulation_quotient,
+        BisimOutcome, BisimResult, NonBisimAnalysis, QuotientGraph, SharedQuotients,
+        analyze_bisimulation, check_bisimulation, check_completed_simulation_quotient,
     },
     canonical::{CommonFields, project_labels},
     isomorphism::{IsoResult, check_isomorphism},
@@ -300,7 +300,7 @@ pub fn diff_programs(
     };
 
     let both_complete = !ga.truncated && !gb.truncated;
-    let mut deferred_bisim: Option<Box<NonBisimAnalysis>> = None;
+    let mut deferred_bisim: Option<Box<NonBisimAnalysis<'_>>> = None;
 
     // 1. Proven isomorphism -> Identical.
     if both_complete {
@@ -357,39 +357,32 @@ pub fn diff_programs(
                 }
             }
 
-            let (a_refines_b, b_refines_a) = if let Some(quots) = deferred_bisim
-                .as_deref()
-                .and_then(|analysis| analysis.build_quotients(&ga, &gb, &proj.a_labels, &proj.b_labels))
-            {
-                (
-                    check_completed_simulation_quotient(
-                        &quots.qa,
-                        &quots.qb,
-                        common.a_has_extra_fields,
-                    ),
-                    check_completed_simulation_quotient(
-                        &quots.qb,
-                        &quots.qa,
-                        common.b_has_extra_fields,
-                    ),
-                )
+            let (a_refines_b, b_refines_a) = if ga.initial_count == 0 || gb.initial_count == 0 {
+                (Some(ga.initial_count == 0), Some(gb.initial_count == 0))
             } else {
-                (
-                    check_completed_simulation(
-                        &ga,
-                        &gb,
-                        &proj.a_labels,
-                        &proj.b_labels,
-                        common.a_has_extra_fields,
+                let quots = deferred_bisim
+                    .as_deref()
+                    .and_then(NonBisimAnalysis::build_quotients)
+                    .or_else(|| {
+                        let qa = QuotientGraph::try_from_raw(&ga, &proj.a_labels)?;
+                        let qb = QuotientGraph::try_from_raw(&gb, &proj.b_labels)?;
+                        Some(SharedQuotients { qa, qb })
+                    });
+                match quots {
+                    Some(quots) => (
+                        check_completed_simulation_quotient(
+                            &quots.qa,
+                            &quots.qb,
+                            common.a_has_extra_fields,
+                        ),
+                        check_completed_simulation_quotient(
+                            &quots.qb,
+                            &quots.qa,
+                            common.b_has_extra_fields,
+                        ),
                     ),
-                    check_completed_simulation(
-                        &gb,
-                        &ga,
-                        &proj.b_labels,
-                        &proj.a_labels,
-                        common.b_has_extra_fields,
-                    ),
-                )
+                    None => (None, None),
+                }
             };
             match (a_refines_b, b_refines_a) {
                 (Some(true), Some(false)) => {
@@ -481,11 +474,7 @@ pub fn diff_programs(
 
     // 5. Verified distinguishing HML formula (lazily reconstructed only after trace search fails).
     if let (Some(analysis), Some(proj)) = (deferred_bisim, &projected)
-        && let Some(hml) = analysis.synthesize_hml_witness(
-            &ga,
-            &gb,
-            Some((&proj.a_labels, &proj.b_labels, &proj.label_predicates)),
-        )
+        && let Some(hml) = analysis.synthesize_hml_witness(&proj.label_predicates)
     {
         notes.push("distinguished by verified Hennessy-Milner modal formula".into());
         return DiffReport {
