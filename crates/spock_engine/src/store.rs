@@ -173,13 +173,24 @@ struct SlotTable {
     slots: Box<[AtomicU64]>,
 }
 
+/// Raw pointer to a retired [`SlotTable`], kept raw until quiescent reclamation so
+/// `grow_live` never constructs a unique `Box` while concurrent readers may still hold
+/// shared slices into the table.
+struct RetiredTable(*mut SlotTable);
+
+// SAFETY: `SlotTable` owns `Box<[AtomicU64]>`, which is `Send`, and the pointer is only
+// dereferenced or freed once all readers have quiesced or in `Store::drop`.
+unsafe impl Send for RetiredTable {}
+
 pub struct Store {
     /// Current open-addressing table pointer (replaced by `grow` / `grow_live`; prior tables
-    /// from `grow_live` stay allocated in `old_tables` until quiescent `grow` or `Drop`).
+    /// from `grow_live` stay allocated in `old_tables` until quiescent `reclaim_old_tables`,
+    /// quiescent `grow`, or `Drop`).
     table: AtomicPtr<SlotTable>,
     /// Previous `SlotTable`s retired during `grow_live`, kept valid for fence-free read-hit probes.
-    #[allow(clippy::vec_box)]
-    old_tables: Mutex<Vec<Box<SlotTable>>>,
+    old_tables: Mutex<Vec<RetiredTable>>,
+    /// Lock-free count of `old_tables` so quiescent barriers skip locking when empty.
+    retired_tables: AtomicUsize,
     /// Atomic mirror of `slots.len()`, safe to read outside `in_intern` (e.g. `needs_growth`).
     capacity: AtomicUsize,
     arenas: Box<[Arena]>,
@@ -300,6 +311,7 @@ impl Store {
         Ok(Store {
             table: AtomicPtr::new(table),
             old_tables: Mutex::new(Vec::new()),
+            retired_tables: AtomicUsize::new(0),
             capacity: AtomicUsize::new(1usize << log2),
             arenas,
             tables,
@@ -405,6 +417,31 @@ impl Store {
         }
     }
 
+    /// Reclaims all retired slot tables left behind by concurrent [`Self::grow_live`] calls,
+    /// returning how many tables were freed.
+    ///
+    /// # Safety
+    ///
+    /// No other thread may concurrently access this store (in particular, no thread may be
+    /// inside [`StoreWriter::intern`] or holding a reference derived from `self.table`).
+    pub(crate) unsafe fn reclaim_old_tables(&self) -> usize {
+        if self.retired_tables.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        let retired = {
+            let mut guard = self.old_tables.lock().expect("old_tables");
+            self.retired_tables.store(0, Ordering::Release);
+            std::mem::take(&mut *guard)
+        };
+        let count = retired.len();
+        for table in retired {
+            // SAFETY: each `RetiredTable` came from `Box::into_raw` and the caller guarantees
+            // no concurrent readers remain.
+            unsafe { drop(Box::from_raw(table.0)) };
+        }
+        count
+    }
+
     /// Doubles the table until it has `2^log2` slots or more, rehashing every entry on up to
     /// `threads` threads.
     ///
@@ -427,34 +464,48 @@ impl Store {
 
     unsafe fn grow_inner(&self, log2: u32, threads: usize, free_old: bool) -> Result<(), NoMemory> {
         let old_ptr = self.table.load(Ordering::Acquire);
-        // SAFETY: `old_ptr` is the current live table.
-        let old = unsafe { &(*old_ptr).slots };
-        if old.len() >= 1 << log2 {
-            return Ok(());
-        }
+        let old_len = {
+            // SAFETY: `old_ptr` is the current live table.
+            let old = unsafe { &(*old_ptr).slots };
+            if old.len() >= 1 << log2 {
+                if free_old {
+                    // SAFETY: `free_old` is only true when the caller guarantees exclusive access.
+                    unsafe { self.reclaim_old_tables() };
+                }
+                return Ok(());
+            }
+            old.len()
+        };
         let new = try_zeroed_slots(log2)?;
         let mask = new.len() - 1;
-        in_parallel(threads, old.len().div_ceil(REHASH_RUN), |run| {
-            let end = (run * REHASH_RUN + REHASH_RUN).min(old.len());
-            for slot in &old[run * REHASH_RUN..end] {
-                let raw = slot.load(Ordering::Relaxed);
-                if raw != 0 {
-                    let (kind, words) = self.entry(raw & ID_MASK);
-                    put_rehashed(&new, mask, entry_hash(kind, words), raw);
+        {
+            // SAFETY: `old_ptr` stays live until after `in_parallel` finishes, and no writers
+            // can mutate `old` while `grow_inner` runs.
+            let old = unsafe { &(*old_ptr).slots };
+            in_parallel(threads, old_len.div_ceil(REHASH_RUN), |run| {
+                let end = (run * REHASH_RUN + REHASH_RUN).min(old.len());
+                for slot in &old[run * REHASH_RUN..end] {
+                    let raw = slot.load(Ordering::Relaxed);
+                    if raw != 0 {
+                        let (kind, words) = self.entry(raw & ID_MASK);
+                        put_rehashed(&new, mask, entry_hash(kind, words), raw);
+                    }
                 }
-            }
-        });
+            });
+        }
         let new_len = new.len();
         let new_ptr = Box::into_raw(Box::new(SlotTable { slots: new }));
         self.table.store(new_ptr, Ordering::Release);
         self.capacity.store(new_len, Ordering::Release);
-        // SAFETY: `old_ptr` was created by `Box::into_raw`.
-        let old_box = unsafe { Box::from_raw(old_ptr) };
         if free_old {
-            drop(old_box);
-            self.old_tables.lock().expect("old_tables").clear();
+            // SAFETY: `old_ptr` came from `Box::into_raw` and caller guarantees exclusive access.
+            unsafe { drop(Box::from_raw(old_ptr)) };
+            // SAFETY: caller guarantees exclusive access.
+            unsafe { self.reclaim_old_tables() };
         } else {
-            self.old_tables.lock().expect("old_tables").push(old_box);
+            let mut retired = self.old_tables.lock().expect("old_tables");
+            retired.push(RetiredTable(old_ptr));
+            self.retired_tables.store(retired.len(), Ordering::Release);
         }
         Ok(())
     }
@@ -498,6 +549,11 @@ impl Drop for Store {
         if !cur.is_null() {
             // SAFETY: `cur` was allocated via `Box::into_raw` and no readers remain in `drop`.
             unsafe { drop(Box::from_raw(cur)) };
+        }
+        let retired = self.old_tables.get_mut().unwrap_or_else(PoisonError::into_inner);
+        for table in retired.drain(..) {
+            // SAFETY: each `RetiredTable` came from `Box::into_raw` and no readers remain in `drop`.
+            unsafe { drop(Box::from_raw(table.0)) };
         }
         for arena in &mut self.arenas {
             // An arena's writers make its chunks in order, and the last one left off before
