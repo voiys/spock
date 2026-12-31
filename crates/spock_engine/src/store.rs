@@ -442,6 +442,11 @@ impl Store {
         count
     }
 
+    #[cfg(test)]
+    pub(crate) fn retired_table_count(&self) -> usize {
+        self.retired_tables.load(Ordering::Acquire)
+    }
+
     /// Doubles the table until it has `2^log2` slots or more, rehashing every entry on up to
     /// `threads` threads.
     ///
