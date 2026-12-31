@@ -5,7 +5,9 @@ use std::{
     process::ExitCode,
 };
 
-use spock_diff::{DEFAULT_MAX_STATES, DiffOptions, diff_git, diff_pair_paths, format_human, worst_exit_code};
+use spock_diff::{
+    DEFAULT_MAX_STATES, DiffOptions, diff_git, diff_pair_paths, format_human, worst_exit_code,
+};
 
 /// Exit code for CLI usage errors.
 const USAGE_ERROR: u8 = 2;
@@ -43,15 +45,17 @@ pub struct DiffArgs {
     #[arg(long)]
     structural: bool,
 
+    /// Worker thread budget for parallel exploration [default: $SPOCK_WORKERS, else one per core].
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    workers: Option<u64>,
+
     /// Suppress human-readable output (still exits with the semantic verdict exit code).
     #[arg(long)]
     quiet: bool,
 }
 
 fn is_cfg(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("cfg"))
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("cfg"))
 }
 
 struct PairArgs<'a> {
@@ -99,12 +103,21 @@ fn parse_pair_args(files: &[PathBuf]) -> Result<PairArgs<'_>, String> {
 }
 
 pub fn run(args: DiffArgs) -> ExitCode {
+    let workers = match crate::suite::budget::WorkerBudget::from_flag(args.workers) {
+        Ok(budget) => budget.total().get(),
+        Err(err) => {
+            eprintln!("spock diff: {err}");
+            return ExitCode::from(USAGE_ERROR);
+        }
+    };
+
     #[expect(clippy::needless_update)]
     let opts = DiffOptions {
         max_states: args.max_states,
         depth: args.depth,
         structural_only: args.structural,
         model: args.model.clone(),
+        workers: Some(workers),
         ..Default::default()
     };
 
