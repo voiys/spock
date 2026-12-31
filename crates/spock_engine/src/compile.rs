@@ -1719,18 +1719,17 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             Step::Yield(e) => self.yield_state(e, scope, y),
             Step::Stop => Ok(()),
             Step::OneOf { local, domain, then } => {
-                let it = self.code.iters;
                 if let Some(base) = self.subset_domain_base(domain)
                     && let Some((guards, rest)) =
                         self.extract_subset_guards_step(*local, then, self.splits)
                 {
-                    let split = self.splits.then(|| (it, self.has_choice(&rest)));
+                    let split = self.splits.then(|| self.has_choice(&rest));
                     return self.each_bind_subsets_narrowed(
                         base,
                         &guards,
                         scope,
                         split,
-                        |c, scope, elem| {
+                        |c, scope, elem, it| {
                             c.loops.push(it);
                             scope.set_at(*local, Bind::Reg(elem), c.loops.len() as u32);
                             c.step(&rest, scope, y)?;
@@ -1743,7 +1742,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     && let Some((guards, rest)) =
                         self.extract_map_guards_step(*local, keys_expr, then)
                 {
-                    let split = self.splits.then(|| (it, self.has_choice(&rest)));
+                    let split = self.splits.then(|| self.has_choice(&rest));
                     let defer_map = matches!(y, Yield::Emit)
                         && only_stored_in_slotted_fields(&rest, *local, &self.code.layout);
                     return self.each_bind_maps_narrowed(
@@ -1754,7 +1753,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                         scope,
                         split,
                         defer_map,
-                        |c, scope, bind| {
+                        |c, scope, bind, it| {
                             c.loops.push(it);
                             scope.set_at(*local, bind, c.loops.len() as u32);
                             c.step(&rest, scope, y)?;
@@ -1763,11 +1762,11 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                         },
                     );
                 }
-                let split = self.splits.then(|| (it, self.has_choice(then)));
+                let split = self.splits.then(|| self.has_choice(then));
                 let defer_map = matches!(y, Yield::Emit)
                     && matches!(domain, Domain::Set(s) if matches!(s.kind, ExprKind::Builtin(Builtin::Maps, _)))
                     && only_stored_in_slotted_fields(then, *local, &self.code.layout);
-                self.each_bind(domain, scope, split, defer_map, |c, scope, bind| {
+                self.each_bind(domain, scope, split, defer_map, |c, scope, bind, it| {
                     c.loops.push(it);
                     scope.set_at(*local, bind, c.loops.len() as u32);
                     c.step(then, scope, y)?;
@@ -1776,8 +1775,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 })
             }
             Step::Random { local, domain, outcome } => {
-                let it = self.code.iters;
-                self.each(domain, scope, |c, scope, elem| {
+                self.each_bind(domain, scope, None, false, |c, scope, bind, it| {
+                    let Bind::Reg(elem) = bind else {
+                        unreachable!("non-deferred each binds a register");
+                    };
                     c.loops.push(it);
                     scope.set_at(*local, Bind::Reg(elem), c.loops.len() as u32);
                     // The loop body is compiled once and allocates one Emitted.site.
@@ -2845,22 +2846,28 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                         self.extract_subset_guards_quant(exists, binders[0].0, body)
                 {
                     let local = binders[0].0;
-                    self.each_bind_subsets_narrowed(base, &guards, scope, None, |c, scope, elem| {
-                        scope.set(local, Bind::Reg(elem));
-                        if let Some(rem) = &rem_body {
-                            let b = c.expr(rem, scope)?;
-                            let skip = c.label();
-                            c.emit(Inst::Test { cond: b, when: !exists, to: skip });
-                            c.emit(Inst::Const { dst, w: Word::bool(exists) });
-                            c.emit(Inst::Jump { to: out });
-                            c.place(skip);
-                        } else {
-                            // `exists r in D.subsets() { G(r) }`: any narrowed element witnesses it.
-                            c.emit(Inst::Const { dst, w: Word::bool(exists) });
-                            c.emit(Inst::Jump { to: out });
-                        }
-                        Ok(())
-                    })?;
+                    self.each_bind_subsets_narrowed(
+                        base,
+                        &guards,
+                        scope,
+                        None,
+                        |c, scope, elem, _| {
+                            scope.set(local, Bind::Reg(elem));
+                            if let Some(rem) = &rem_body {
+                                let b = c.expr(rem, scope)?;
+                                let skip = c.label();
+                                c.emit(Inst::Test { cond: b, when: !exists, to: skip });
+                                c.emit(Inst::Const { dst, w: Word::bool(exists) });
+                                c.emit(Inst::Jump { to: out });
+                                c.place(skip);
+                            } else {
+                                // `exists r in D.subsets() { G(r) }`: any narrowed element witnesses it.
+                                c.emit(Inst::Const { dst, w: Word::bool(exists) });
+                                c.emit(Inst::Jump { to: out });
+                            }
+                            Ok(())
+                        },
+                    )?;
                     self.place(out);
                     return Ok(dst);
                 }
@@ -2878,7 +2885,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                         scope,
                         None,
                         false,
-                        |c, scope, bind| {
+                        |c, scope, bind, _| {
                             scope.set(local, bind);
                             if let Some(rem) = &rem_body {
                                 let b = c.expr(rem, scope)?;
@@ -2934,21 +2941,27 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     && let Some((guards, rem_body)) =
                         self.extract_subset_guards_expr(*local, body, true)
                 {
-                    self.each_bind_subsets_narrowed(base, &guards, scope, None, |c, scope, elem| {
-                        scope.set(*local, Bind::Reg(elem));
-                        if let Some(rem) = &rem_body {
-                            let b = c.expr(rem, scope)?;
-                            let skip = c.label();
-                            c.emit(Inst::Test { cond: b, when: false, to: skip });
-                            c.emit(Inst::Move { dst, src: elem });
-                            c.emit(Inst::Jump { to: found });
-                            c.place(skip);
-                        } else {
-                            c.emit(Inst::Move { dst, src: elem });
-                            c.emit(Inst::Jump { to: found });
-                        }
-                        Ok(())
-                    })?;
+                    self.each_bind_subsets_narrowed(
+                        base,
+                        &guards,
+                        scope,
+                        None,
+                        |c, scope, elem, _| {
+                            scope.set(*local, Bind::Reg(elem));
+                            if let Some(rem) = &rem_body {
+                                let b = c.expr(rem, scope)?;
+                                let skip = c.label();
+                                c.emit(Inst::Test { cond: b, when: false, to: skip });
+                                c.emit(Inst::Move { dst, src: elem });
+                                c.emit(Inst::Jump { to: found });
+                                c.place(skip);
+                            } else {
+                                c.emit(Inst::Move { dst, src: elem });
+                                c.emit(Inst::Jump { to: found });
+                            }
+                            Ok(())
+                        },
+                    )?;
                 } else if let Some((keys_expr, vals_expr, maps_span)) = maps_domain_args(domain)
                     && let Some((guards, rem_body)) =
                         self.extract_map_guards_expr(*local, keys_expr, body)
@@ -2961,7 +2974,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                         scope,
                         None,
                         false,
-                        |c, scope, bind| {
+                        |c, scope, bind, _| {
                             let Bind::Reg(elem) = bind else {
                                 unreachable!("non-deferred maps loop binds a register");
                             };
@@ -3032,18 +3045,24 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                         self.extract_subset_guards_expr(binders[0].0, flt, true)
                 {
                     let local = binders[0].0;
-                    self.each_bind_subsets_narrowed(base, &guards, scope, None, |c, scope, elem| {
-                        scope.set(local, Bind::Reg(elem));
-                        let skip = c.label();
-                        if let Some(rem) = &rem_filter {
-                            let t = c.expr(rem, scope)?;
-                            c.emit(Inst::Test { cond: t, when: false, to: skip });
-                        }
-                        let v = c.expr(value, scope)?;
-                        c.emit(Inst::BuildPush { b, src: v });
-                        c.place(skip);
-                        Ok(())
-                    })?;
+                    self.each_bind_subsets_narrowed(
+                        base,
+                        &guards,
+                        scope,
+                        None,
+                        |c, scope, elem, _| {
+                            scope.set(local, Bind::Reg(elem));
+                            let skip = c.label();
+                            if let Some(rem) = &rem_filter {
+                                let t = c.expr(rem, scope)?;
+                                c.emit(Inst::Test { cond: t, when: false, to: skip });
+                            }
+                            let v = c.expr(value, scope)?;
+                            c.emit(Inst::BuildPush { b, src: v });
+                            c.place(skip);
+                            Ok(())
+                        },
+                    )?;
                 } else if binders.len() == 1
                     && let Some(flt) = filter.as_deref()
                     && let Some((keys_expr, vals_expr, maps_span)) = maps_domain_args(&binders[0].1)
@@ -3059,7 +3078,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                         scope,
                         None,
                         false,
-                        |c, scope, bind| {
+                        |c, scope, bind, _| {
                             scope.set(local, bind);
                             let skip = c.label();
                             if let Some(rem) = &rem_filter {
@@ -4891,10 +4910,40 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         scope: &mut Scope,
         body: impl FnOnce(&mut Self, &mut Scope, Reg) -> R<()>,
     ) -> R<()> {
-        self.each_bind(domain, scope, None, false, |c, scope, bind| match bind {
+        self.each_bind(domain, scope, None, false, |c, scope, bind, _| match bind {
             Bind::Reg(elem) => body(c, scope, elem),
             _ => unreachable!("non-deferred each binds a register"),
         })
+    }
+
+    /// Emits the `IterNext -> Split -> body -> Unsplit -> Jump -> done` loop bracket for an
+    /// initialized iterator `it`. Calling this right after emitting `IterStart` / `IterRange` /
+    /// `IterSubsets` / `IterMaps` keeps `[source, IterNext, Split]` adjacent for
+    /// [`large_initial_product`].
+    fn iter_loop(
+        &mut self,
+        it: u32,
+        split: Option<bool>,
+        scope: &mut Scope,
+        body: impl FnOnce(&mut Self, &mut Scope, Reg) -> R<()>,
+    ) -> R<()> {
+        let (top, done) = (self.label(), self.label());
+        let raw = self.reg();
+        self.place(top);
+        self.emit(Inst::IterNext { it, dst: raw, done });
+        let skip = split.map(|nested| {
+            let skip = self.label();
+            self.emit(Inst::Split { it, nested, skip });
+            skip
+        });
+        body(self, scope, raw)?;
+        if let Some(skip) = skip {
+            self.emit(Inst::Unsplit);
+            self.place(skip);
+        }
+        self.emit(Inst::Jump { to: top });
+        self.place(done);
+        Ok(())
     }
 
     /// Like [`Compiler::each`], placing `Split` before lazy element materialization
@@ -4905,9 +4954,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         &mut self,
         domain: &Domain,
         scope: &mut Scope,
-        split: Option<(u32, bool)>,
+        split: Option<bool>,
         defer_map: bool,
-        body: impl FnOnce(&mut Self, &mut Scope, Bind) -> R<()>,
+        body: impl FnOnce(&mut Self, &mut Scope, Bind, u32) -> R<()>,
     ) -> R<()> {
         enum Lazy {
             Direct,
@@ -4950,7 +4999,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     let eq = self.op2(Op2::Eq, raw, sv);
                     self.emit(Inst::Test { cond: eq, when: true, to: top });
                 }
-                body(self, scope, Bind::Reg(raw))?;
+                body(self, scope, Bind::Reg(raw), it)?;
                 self.emit(Inst::Jump { to: top });
                 self.place(done);
                 return Ok(());
@@ -4968,23 +5017,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 let one = self.konst(Word::int(1));
                 let zero = self.konst(Word::int(0));
                 self.emit(Inst::IterRange { it, lo: one, hi: zero, inclusive: true });
-                let (top, done) = (self.label(), self.label());
-                let raw = self.reg();
-                self.place(top);
-                self.emit(Inst::IterNext { it, dst: raw, done });
-                let skip = split.map(|(split_it, nested)| {
-                    let skip = self.label();
-                    self.emit(Inst::Split { it: split_it, nested, skip });
-                    skip
+                return self.iter_loop(it, split, scope, |c, scope, raw| {
+                    body(c, scope, Bind::Reg(raw), it)
                 });
-                body(self, scope, Bind::Reg(raw))?;
-                if let Some(skip) = skip {
-                    self.emit(Inst::Unsplit);
-                    self.place(skip);
-                }
-                self.emit(Inst::Jump { to: top });
-                self.place(done);
-                return Ok(());
             }
             return self.each_product_type(&field_tys, scope, split, body);
         }
@@ -5080,37 +5115,23 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 }
             },
         };
-        let (top, done) = (self.label(), self.label());
-        let raw = self.reg();
-        self.place(top);
-        self.emit(Inst::IterNext { it, dst: raw, done });
-        let skip = split.map(|(split_it, nested)| {
-            let skip = self.label();
-            self.emit(Inst::Split { it: split_it, nested, skip });
-            skip
-        });
-        let bind = match lazy {
-            Lazy::Direct => Bind::Reg(raw),
-            Lazy::Map { keys, vals } if defer_map => Bind::MapAt { keys, vals, idx: raw },
-            Lazy::Map { keys, vals } => {
-                let elem = self.reg();
-                self.emit(Inst::Op3 { op: Op3::MapAt, dst: elem, a: keys, b: vals, c: raw });
-                Bind::Reg(elem)
-            }
-            Lazy::Subset { src } => {
-                let elem = self.reg();
-                self.emit(Inst::Op2 { op: Op2::SubsetAt, dst: elem, a: src, b: raw });
-                Bind::Reg(elem)
-            }
-        };
-        body(self, scope, bind)?;
-        if let Some(skip) = skip {
-            self.emit(Inst::Unsplit);
-            self.place(skip);
-        }
-        self.emit(Inst::Jump { to: top });
-        self.place(done);
-        Ok(())
+        self.iter_loop(it, split, scope, |c, scope, raw| {
+            let bind = match lazy {
+                Lazy::Direct => Bind::Reg(raw),
+                Lazy::Map { keys, vals } if defer_map => Bind::MapAt { keys, vals, idx: raw },
+                Lazy::Map { keys, vals } => {
+                    let elem = c.reg();
+                    c.emit(Inst::Op3 { op: Op3::MapAt, dst: elem, a: keys, b: vals, c: raw });
+                    Bind::Reg(elem)
+                }
+                Lazy::Subset { src } => {
+                    let elem = c.reg();
+                    c.emit(Inst::Op2 { op: Op2::SubsetAt, dst: elem, a: src, b: raw });
+                    Bind::Reg(elem)
+                }
+            };
+            body(c, scope, bind, it)
+        })
     }
 
     fn expr_is_infallible(&mut self, e: &Expr) -> bool {
@@ -5502,11 +5523,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         base: SubsetBase<'_>,
         guards: &[SubsetGuard<'_>],
         scope: &mut Scope,
-        split: Option<(u32, bool)>,
-        body: impl FnOnce(&mut Self, &mut Scope, Reg) -> R<()>,
+        split: Option<bool>,
+        body: impl FnOnce(&mut Self, &mut Scope, Reg, u32) -> R<()>,
     ) -> R<()> {
         const MAX_BITS: i32 = 54;
-        // Reserve the main loop iterator first so `split_it` and `self.loops` align.
         let it = self.code.iters;
         self.code.iters += 1;
 
@@ -5573,24 +5593,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             let hi_w = self.heap.int(rank_hi as i64);
             let (lo_r, hi_r) = (self.konst(lo_w), self.konst(hi_w));
             self.emit(Inst::IterRange { it, lo: lo_r, hi: hi_r, inclusive: false });
-            let (top, done) = (self.label(), self.label());
-            let raw = self.reg();
-            self.place(top);
-            self.emit(Inst::IterNext { it, dst: raw, done });
-            let skip = split.map(|(split_it, nested)| {
-                let skip = self.label();
-                self.emit(Inst::Split { it: split_it, nested, skip });
-                skip
+            return self.iter_loop(it, split, scope, |c, scope, raw| {
+                let elem = c.op2(Op2::SubsetAt, d_reg, raw);
+                body(c, scope, elem, it)
             });
-            let elem = self.op2(Op2::SubsetAt, d_reg, raw);
-            body(self, scope, elem)?;
-            if let Some(skip) = skip {
-                self.emit(Inst::Unsplit);
-                self.place(skip);
-            }
-            self.emit(Inst::Jump { to: top });
-            self.place(done);
-            return Ok(());
         }
 
         // Enforce `|D| <= 54` (`MAX_STREAMED_SUBSET_BITS`) before evaluating any guards so
@@ -5798,27 +5804,14 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             self.span = outer_span;
         }
 
-        let (top, done) = (self.label(), self.label());
-        let raw = self.reg();
-        self.place(top);
-        self.emit(Inst::IterNext { it, dst: raw, done });
-        let skip = split.map(|(split_it, nested)| {
-            let skip = self.label();
-            self.emit(Inst::Split { it: split_it, nested, skip });
-            skip
-        });
-        let sub = self.op2(Op2::SubsetAt, stream_src, raw);
-        let elem = match lo_reg {
-            Some(lo) => self.op2_hint(Op2::Union, lo, sub, d_dom),
-            None => sub,
-        };
-        body(self, scope, elem)?;
-        if let Some(skip) = skip {
-            self.emit(Inst::Unsplit);
-            self.place(skip);
-        }
-        self.emit(Inst::Jump { to: top });
-        self.place(done);
+        self.iter_loop(it, split, scope, |c, scope, raw| {
+            let sub = c.op2(Op2::SubsetAt, stream_src, raw);
+            let elem = match lo_reg {
+                Some(lo) => c.op2_hint(Op2::Union, lo, sub, d_dom),
+                None => sub,
+            };
+            body(c, scope, elem, it)
+        })?;
         self.place(skip_all);
         Ok(())
     }
@@ -6188,9 +6181,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         maps_span: Span,
         guards: &[MapGuard<'_>],
         scope: &mut Scope,
-        split: Option<(u32, bool)>,
+        split: Option<bool>,
         defer_map: bool,
-        body: impl FnOnce(&mut Self, &mut Scope, Bind) -> R<()>,
+        body: impl FnOnce(&mut Self, &mut Scope, Bind, u32) -> R<()>,
     ) -> R<()> {
         let it = self.code.iters;
         self.code.iters += 1;
@@ -6256,30 +6249,16 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             let outer_span = std::mem::replace(&mut self.span, maps_span);
             self.emit(Inst::IterMaps { it, keys: keys_reg, vals: v_cur });
             self.span = outer_span;
-            let (top, done) = (self.label(), self.label());
-            let raw = self.reg();
-            self.place(top);
-            self.emit(Inst::IterNext { it, dst: raw, done });
-            let skip = split.map(|(split_it, nested)| {
-                let skip = self.label();
-                self.emit(Inst::Split { it: split_it, nested, skip });
-                skip
+            return self.iter_loop(it, split, scope, |c, scope, raw| {
+                let bind = if defer_map {
+                    Bind::MapAt { keys: keys_reg, vals: v_cur, idx: raw }
+                } else {
+                    let elem = c.reg();
+                    c.emit(Inst::Op3 { op: Op3::MapAt, dst: elem, a: keys_reg, b: v_cur, c: raw });
+                    Bind::Reg(elem)
+                };
+                body(c, scope, bind, it)
             });
-            let bind = if defer_map {
-                Bind::MapAt { keys: keys_reg, vals: v_cur, idx: raw }
-            } else {
-                let elem = self.reg();
-                self.emit(Inst::Op3 { op: Op3::MapAt, dst: elem, a: keys_reg, b: v_cur, c: raw });
-                Bind::Reg(elem)
-            };
-            body(self, scope, bind)?;
-            if let Some(skip) = skip {
-                self.emit(Inst::Unsplit);
-                self.place(skip);
-            }
-            self.emit(Inst::Jump { to: top });
-            self.place(done);
-            return Ok(());
         }
 
         let skip_all = self.label();
@@ -6365,29 +6344,16 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             let outer_span = std::mem::replace(&mut self.span, maps_span);
             self.emit(Inst::IterMaps { it, keys: k_free, vals: v_cur });
             self.span = outer_span;
-            let (top, done) = (self.label(), self.label());
-            let raw = self.reg();
-            self.place(top);
-            self.emit(Inst::IterNext { it, dst: raw, done });
-            let skip = split.map(|(split_it, nested)| {
-                let skip = self.label();
-                self.emit(Inst::Split { it: split_it, nested, skip });
-                skip
-            });
-            let mut elem = self.reg();
-            self.emit(Inst::Op3 { op: Op3::MapAt, dst: elem, a: k_free, b: v_cur, c: raw });
-            for (k_r, v_r) in pinned_pairs {
-                let next = self.reg();
-                self.emit(Inst::Op3 { op: Op3::Put, dst: next, a: elem, b: k_r, c: v_r });
-                elem = next;
-            }
-            body(self, scope, Bind::Reg(elem))?;
-            if let Some(skip) = skip {
-                self.emit(Inst::Unsplit);
-                self.place(skip);
-            }
-            self.emit(Inst::Jump { to: top });
-            self.place(done);
+            self.iter_loop(it, split, scope, |c, scope, raw| {
+                let mut elem = c.reg();
+                c.emit(Inst::Op3 { op: Op3::MapAt, dst: elem, a: k_free, b: v_cur, c: raw });
+                for (k_r, v_r) in pinned_pairs {
+                    let next = c.reg();
+                    c.emit(Inst::Op3 { op: Op3::Put, dst: next, a: elem, b: k_r, c: v_r });
+                    elem = next;
+                }
+                body(c, scope, Bind::Reg(elem), it)
+            })?;
             self.place(skip_all);
             return Ok(());
         }
@@ -6604,50 +6570,37 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
 
         // Stream ranks `0..total` and unrank into canonical `Build::SortedMap`.
         self.emit(Inst::IterRange { it, lo: zero_k, hi: total, inclusive: false });
-        let (top, done) = (self.label(), self.label());
-        let raw = self.reg();
-        self.place(top);
-        self.emit(Inst::IterNext { it, dst: raw, done });
-        let skip = split.map(|(split_it, nested)| {
-            let skip = self.label();
-            self.emit(Inst::Split { it: split_it, nested, skip });
-            skip
-        });
-        let rem = self.reg();
-        self.emit(Inst::Move { dst: rem, src: raw });
-        let stride = self.reg();
-        self.emit(Inst::Move { dst: stride, src: total });
-        let map_b = self.builder();
-        self.emit(Inst::BuildStart { b: map_b });
-        let unrank_it = self.code.iters;
-        self.code.iters += 1;
-        self.emit(Inst::IterRange { it: unrank_it, lo: zero_k, hi: num_keys, inclusive: false });
-        let (utop, udone) = (self.label(), self.label());
-        let i_r = self.reg();
-        self.place(utop);
-        self.emit(Inst::IterNext { it: unrank_it, dst: i_r, done: udone });
-        let k_i = self.op2(Op2::Index, ks_seq, i_r);
-        let vs_i = self.op2(Op2::Index, codoms_seq, i_r);
-        let len_i = self.op1_hint(Op1::Len, vs_i, SetDom::NeverBitset);
-        let next_stride = self.op2(Op2::Div, stride, len_i);
-        self.emit(Inst::Move { dst: stride, src: next_stride });
-        let digit = self.op2(Op2::Div, rem, stride);
-        let next_rem = self.op2(Op2::Rem, rem, stride);
-        self.emit(Inst::Move { dst: rem, src: next_rem });
-        let v_i = self.op2(Op2::Index, vs_i, digit);
-        self.emit(Inst::BuildPush { b: map_b, src: k_i });
-        self.emit(Inst::BuildPush { b: map_b, src: v_i });
-        self.emit(Inst::Jump { to: utop });
-        self.place(udone);
-        let elem = self.reg();
-        self.emit(Inst::BuildFinish { b: map_b, dst: elem, kind: Build::SortedMap });
-        body(self, scope, Bind::Reg(elem))?;
-        if let Some(skip) = skip {
-            self.emit(Inst::Unsplit);
-            self.place(skip);
-        }
-        self.emit(Inst::Jump { to: top });
-        self.place(done);
+        self.iter_loop(it, split, scope, |c, scope, raw| {
+            let rem = c.reg();
+            c.emit(Inst::Move { dst: rem, src: raw });
+            let stride = c.reg();
+            c.emit(Inst::Move { dst: stride, src: total });
+            let map_b = c.builder();
+            c.emit(Inst::BuildStart { b: map_b });
+            let unrank_it = c.code.iters;
+            c.code.iters += 1;
+            c.emit(Inst::IterRange { it: unrank_it, lo: zero_k, hi: num_keys, inclusive: false });
+            let (utop, udone) = (c.label(), c.label());
+            let i_r = c.reg();
+            c.place(utop);
+            c.emit(Inst::IterNext { it: unrank_it, dst: i_r, done: udone });
+            let k_i = c.op2(Op2::Index, ks_seq, i_r);
+            let vs_i = c.op2(Op2::Index, codoms_seq, i_r);
+            let len_i = c.op1_hint(Op1::Len, vs_i, SetDom::NeverBitset);
+            let next_stride = c.op2(Op2::Div, stride, len_i);
+            c.emit(Inst::Move { dst: stride, src: next_stride });
+            let digit = c.op2(Op2::Div, rem, stride);
+            let next_rem = c.op2(Op2::Rem, rem, stride);
+            c.emit(Inst::Move { dst: rem, src: next_rem });
+            let v_i = c.op2(Op2::Index, vs_i, digit);
+            c.emit(Inst::BuildPush { b: map_b, src: k_i });
+            c.emit(Inst::BuildPush { b: map_b, src: v_i });
+            c.emit(Inst::Jump { to: utop });
+            c.place(udone);
+            let elem = c.reg();
+            c.emit(Inst::BuildFinish { b: map_b, dst: elem, kind: Build::SortedMap });
+            body(c, scope, Bind::Reg(elem), it)
+        })?;
         self.place(skip_all);
         Ok(())
     }
@@ -7188,33 +7141,39 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         &mut self,
         field_tys: &[Ty],
         scope: &mut Scope,
-        split: Option<(u32, bool)>,
-        body: impl FnOnce(&mut Self, &mut Scope, Bind) -> R<()>,
+        split: Option<bool>,
+        body: impl FnOnce(&mut Self, &mut Scope, Bind, u32) -> R<()>,
     ) -> R<()> {
         let mut body = Some(body);
         let mut acc = Vec::with_capacity(field_tys.len());
         self.each_product_fields(
             field_tys,
             0,
+            None,
             &mut acc,
             scope,
-            split.map(|(_, n)| n),
-            &mut |c, scope, bind| {
-                if let Some(f) = body.take() { f(c, scope, bind) } else { Ok(()) }
+            split,
+            &mut |c, scope, bind, outer_it| {
+                if let Some(f) = body.take() { f(c, scope, bind, outer_it) } else { Ok(()) }
             },
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn each_product_fields(
         &mut self,
         field_tys: &[Ty],
         idx: usize,
+        outer_it: Option<u32>,
         acc: &mut Vec<Reg>,
         scope: &mut Scope,
         split_nested: Option<bool>,
-        body: &mut dyn FnMut(&mut Self, &mut Scope, Bind) -> R<()>,
+        body: &mut dyn FnMut(&mut Self, &mut Scope, Bind, u32) -> R<()>,
     ) -> R<()> {
         if idx == field_tys.len() {
+            let Some(outer_it) = outer_it else {
+                unreachable!("each_product_type requires at least one field");
+            };
             let b = self.builder();
             self.emit(Inst::BuildStart { b });
             for &r in acc.iter() {
@@ -7222,20 +7181,25 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             }
             let dst = self.reg();
             self.emit(Inst::BuildFinish { b, dst, kind: Build::Tuple });
-            return body(self, scope, Bind::Reg(dst));
+            return body(self, scope, Bind::Reg(dst), outer_it);
         }
         let is_last = idx + 1 == field_tys.len();
-        let step_split = split_nested.map(|outer_nested| {
-            let it = self.code.iters;
-            (it, if is_last { outer_nested } else { true })
-        });
+        let step_split = split_nested.map(|outer_nested| if is_last { outer_nested } else { true });
         let dom = Domain::Type(field_tys[idx]);
-        self.each_bind(&dom, scope, step_split, false, |c, scope, bind| {
+        self.each_bind(&dom, scope, step_split, false, |c, scope, bind, it| {
             let Bind::Reg(r) = bind else {
                 unreachable!("product type field binds a register");
             };
             acc.push(r);
-            let res = c.each_product_fields(field_tys, idx + 1, acc, scope, split_nested, body);
+            let res = c.each_product_fields(
+                field_tys,
+                idx + 1,
+                Some(outer_it.unwrap_or(it)),
+                acc,
+                scope,
+                split_nested,
+                body,
+            );
             acc.pop();
             res
         })
