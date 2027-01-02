@@ -657,18 +657,47 @@ fn assumptions_are_functions_of_the_constants_and_may_be_all_a_model_checks() {
 }
 
 #[test]
-fn a_real_fairness_view_cannot_hide_a_ghost_target_comparison() {
-    let source = "
+fn fairness_properties_and_refinements_work_on_ghost_state_while_user_steps_to_stays_blocked() {
+    // Regression for T72: synthetic fairness/refinement predicate actions (`action_to` with
+    // `changes` and `action_moves`) are property predicates, not model transitions, so they
+    // must lower cleanly on `#ghost` states — while user-action `steps_to(...)` on `#ghost`
+    // state remains rejected for ghost non-interference.
+    for expr in [
+        "weakly_fair(State::next)",
+        "strongly_fair(State::next)",
+        "weakly_fair(State::next, changes: fn(s: State) { s.x })",
+        "strongly_fair(State::next, changes: fn(s: State) { s.x })",
+    ] {
+        let source = format!(
+            "struct State {{ x: Int, #g: Int }}
+             impl State {{
+                 action init() -> State {{ State {{ x: 0, #g: 0 }} }}
+                 action next(self) -> State {{ Self {{ x: 1 - self.x, #g: self.#g + 1 }} }}
+                 fn req() -> Fairness {{ [{expr}] }}
+             }}
+             model m {{ init = State::init; next = State::next; properties = [State::req]; }}"
+        );
+        let prog = load("ghost.spock", &source, Some("m"))
+            .unwrap_or_else(|e| panic!("{expr} should lower on #ghost state: {e}"));
+        assert_eq!(prog.validate(), Ok(()));
+    }
+
+    // User action calling `steps_to(...)` on a `#ghost` state must STILL be rejected!
+    let bad_user_steps_to = "
 struct State { x: Int, #g: Int }
 impl State {
     action init() -> State { State { x: 0, #g: 0 } }
-    action next(self) -> State { self }
-    fn request() -> Fairness { [strongly_fair(State::next, changes: fn(s: State) { s.x })] }
+    action bump(self) -> State { Self { x: 1 - self.x, #g: self.#g + 1 } }
+    action next(self) -> State {
+        require steps_to(self.bump(), State { x: 1, #g: 1 });
+        self.bump()
+    }
 }
-model m { init = State::init; next = State::next; properties = [State::request]; }
+model m { init = State::init; next = State::next; }
 ";
-    let error = load("ghost.spock", source, Some("m")).expect_err("unchecked ghost comparison");
-    assert!(error.to_string().contains("action guard"), "{error}");
+    let err = load("ghost_user.spock", bad_user_steps_to, Some("m"))
+        .expect_err("user action steps_to on #ghost state must be rejected");
+    assert!(err.to_string().contains("ghost") || err.to_string().contains("action guard"), "{err}");
 }
 
 #[test]

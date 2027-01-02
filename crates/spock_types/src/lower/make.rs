@@ -112,6 +112,7 @@ impl Lowerer<'_> {
         let body = make.bind_if(step, taken.state, taken.action, call, cond);
         let name = format!("{} (to a state)", self.program.actions[taken.action.index()].name);
         let id = self.add_action(name, taken.params.len() as u32 + 1, frame, body);
+        self.synthetic_actions.insert(id);
         if changes.is_none() {
             self.steps_to.insert(taken.action, id);
         }
@@ -133,7 +134,9 @@ impl Lowerer<'_> {
         let call = args.iter().map(|a| frame.get(*a)).collect();
         let body = make.bind_if(step, taken.state, taken.action, call, cond);
         let name = format!("{} (a change)", self.program.actions[taken.action.index()].name);
-        self.add_action(name, taken.params.len() as u32, frame, body)
+        let id = self.add_action(name, taken.params.len() as u32, frame, body);
+        self.synthetic_actions.insert(id);
+        id
     }
 
     /// Whether the step from `from` to `to` changes `changes(..)`, or else the state.

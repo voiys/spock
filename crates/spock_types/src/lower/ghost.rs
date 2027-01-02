@@ -30,12 +30,11 @@ impl<'a> Lowerer<'a> {
             return Ok(());
         }
 
-        let steps_to_ids: HashSet<ActionId> = self.steps_to.values().copied().collect();
-        let ghost_info = compute_ghost_info(&self.program, &steps_to_ids);
+        let ghost_info = compute_ghost_info(&self.program, &self.synthetic_actions);
 
         for (idx, action) in self.program.actions.iter().enumerate() {
             let aid = ActionId(idx as u32);
-            if steps_to_ids.contains(&aid) {
+            if self.synthetic_actions.contains(&aid) {
                 continue;
             }
             let mut tainted = HashSet::new();
@@ -54,7 +53,7 @@ fn ghost_err(p: &Program, span: ir::Span, msg: impl Into<String>) -> Diagnostic 
 }
 
 /// Returns `true` if `ty` is a struct containing a ghost field or contains one transitively.
-pub(super) fn ty_has_ghost(p: &Program, ty: Ty, seen: &mut HashSet<Ty>) -> bool {
+fn ty_has_ghost(p: &Program, ty: Ty, seen: &mut HashSet<Ty>) -> bool {
     if !seen.insert(ty) {
         return false;
     }

@@ -233,6 +233,7 @@ fn lower_prepared(
         bound_consts: Vec::new(),
         closures: 0,
         steps_to: HashMap::new(),
+        synthetic_actions: HashSet::new(),
         depth: 0,
         traits: HashMap::new(),
         trait_bindings,
@@ -781,6 +782,11 @@ struct Lowerer<'a> {
     /// The action made for each action that `steps_to` or a refinement asks about, which
     /// steps to a given state (`make.rs`).
     steps_to: HashMap<ActionId, ActionId>,
+    /// Synthetic predicate-only actions built by `make.rs` (`action_to` / `action_moves`) for
+    /// `steps_to`, fairness properties, and refinement checks. Never run as model transitions;
+    /// exempt from user-action ghost non-interference checks while still flagged in
+    /// `steps_to_ghost` if invoked from a user action via `enabled(..)`.
+    synthetic_actions: HashSet<ActionId>,
     /// Current expression/step recursion depth, bounded by `MAX_EXPR_DEPTH`.
     depth: usize,
     /// Traits declared across all units, keyed by qualified name.

@@ -339,10 +339,7 @@ impl<'a> Lowerer<'a> {
         let moves = self.action_moves(r.make, &taken, f.changes);
         // TLC's LNAction checks the strong fairness projection before the action.
         // Weak fairness lets a disabled action short-circuit a partial view.
-        // Shared steps_to actions skip non-interference checks. Keep the checked
-        // target comparison if equality can inspect ghost fields.
-        let change_first =
-            f.strong && !super::ghost::ty_has_ghost(&self.program, r.high, &mut HashSet::new());
+        let change_first = f.strong;
         let to = self.action_to(r.make, &taken, (!change_first).then_some(f.changes));
         let kind = if f.strong { "strongly_fair" } else { "weakly_fair" };
         // `!enabled <a>`, of a state, the arguments, and any hidden pre-state vars.
