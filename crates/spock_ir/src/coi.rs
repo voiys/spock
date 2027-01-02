@@ -2578,21 +2578,43 @@ fn expr_can_fail_inner(
             }) || expr_can_fail_inner(p, body, state_ty, state_ty_id, state_locals, memo, visiting)
         }
         ExprKind::SetOf { binders, filter, value } => {
-            binders.iter().any(|(_, d)| match d {
+            // Multi-binder comprehensions (or unbounded `Domain::Type` comprehensions) can
+            // exceed `MAX_ELEMENTS` even when each binder domain is small (matching `hoist.rs`).
+            binders.len() > 1
+                || binders.iter().any(|(_, d)| match d {
+                    Domain::Set(e) => expr_can_fail_inner(
+                        p,
+                        e,
+                        state_ty,
+                        state_ty_id,
+                        state_locals,
+                        memo,
+                        visiting,
+                    ),
+                    Domain::Type(_) => true,
+                })
+                || filter.as_ref().is_some_and(|f| {
+                    expr_can_fail_inner(p, f, state_ty, state_ty_id, state_locals, memo, visiting)
+                })
+                || expr_can_fail_inner(
+                    p,
+                    value,
+                    state_ty,
+                    state_ty_id,
+                    state_locals,
+                    memo,
+                    visiting,
+                )
+        }
+        ExprKind::MapOf { domain, value, .. } => {
+            let dom_fails = match domain.as_ref() {
                 Domain::Set(e) => {
                     expr_can_fail_inner(p, e, state_ty, state_ty_id, state_locals, memo, visiting)
                 }
-                Domain::Type(_) => false,
-            }) || filter.as_ref().is_some_and(|f| {
-                expr_can_fail_inner(p, f, state_ty, state_ty_id, state_locals, memo, visiting)
-            }) || expr_can_fail_inner(p, value, state_ty, state_ty_id, state_locals, memo, visiting)
-        }
-        ExprKind::MapOf { domain, value, .. } => {
-            matches!(
-                domain.as_ref(),
-                Domain::Set(e)
-                    if expr_can_fail_inner(p, e, state_ty, state_ty_id, state_locals, memo, visiting)
-            ) || expr_can_fail_inner(p, value, state_ty, state_ty_id, state_locals, memo, visiting)
+                Domain::Type(_) => true,
+            };
+            dom_fails
+                || expr_can_fail_inner(p, value, state_ty, state_ty_id, state_locals, memo, visiting)
         }
         ExprKind::Const(cid) => p.consts[cid.index()].value.as_ref().is_some_and(|val| {
             let empty = HashSet::new();

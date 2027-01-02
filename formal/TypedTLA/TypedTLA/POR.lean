@@ -891,4 +891,44 @@ theorem por_bounded_depth_unsound_counterexample :
     · rfl
     · simp [G, s11] at hle
 
+/-! ### Part 6: Error-Preserving Enabling Closure (T80) -/
+
+/-- Extended enabling closure when arms may raise a runtime error `armErr j s` (for example,
+    a multi-binder comprehension exceeding `MAX_ELEMENTS` before a trailing false guard):
+    no arm outside `amp ∪ B` may turn an error-free arm in `B` into an erroring one. -/
+structure ErrorEnableClosure {S A : Type} (step : A → S → S → Prop)
+    (armErr : A → S → Prop) (amp B : A → Prop) : Prop where
+  base   : EnableClosure step amp B
+  err_cl : ∀ k j, ¬ amp k → ¬ B k → B j →
+    ∀ s s', step k s s' → armErr j s' → armErr j s
+
+/-- **Error-Preserving Closure Soundness (`error_enable_closure_preserves_safety`):**
+    If `B` satisfies `ErrorEnableClosure` and every arm in `B` is disabled AND error-free at `s`,
+    then no finite path avoiding `amp` can reach a state `s'` where any arm in `B` errors.
+    Conversely, omitting a ghost-field writer `k` of an erroring arm `j ∈ B` violates `err_cl`
+    and lets POR commit `amp` and hide the error (T80). -/
+theorem error_enable_closure_preserves_safety {S A : Type}
+    {step : A → S → S → Prop} {armErr : A → S → Prop} {amp B : A → Prop}
+    (hCl : ErrorEnableClosure step armErr amp B) {s : S}
+    (hDis : ∀ j, B j → ¬ ArmEnabled (step j) s)
+    (hNoErr : ∀ j, B j → ¬ armErr j s) :
+    ∀ w s', LabeledPath step s w s' → (∀ a ∈ w, ¬ amp a) →
+      ∀ j, B j → ¬ armErr j s' := by
+  intro w s' hp
+  induction hp with
+  | nil _ =>
+    intro _ j hBj
+    exact hNoErr j hBj
+  | @cons u v z k rest hst _ ih =>
+    intro hNoAmp j hBj
+    have hkNotAmp : ¬ amp k := hNoAmp k (List.Mem.head rest)
+    have hkNotB : ¬ B k := fun hBk => hDis k hBk ⟨v, hst⟩
+    have hDisV : ∀ j', B j' → ¬ ArmEnabled (step j') v := fun j' hBj' hEnV =>
+      hDis j' hBj' (hCl.base.closed k j' hkNotAmp hkNotB hBj' u v hst hEnV)
+    have hNoErrV : ∀ j', B j' → ¬ armErr j' v := fun j' hBj' hErrV =>
+      hNoErr j' hBj' (hCl.err_cl k j' hkNotAmp hkNotB hBj' u v hst hErrV)
+    have hNoAmpRest : ∀ a ∈ rest, ¬ amp a := fun a ha =>
+      hNoAmp a (List.Mem.tail k ha)
+    exact ih hDisV hNoErrV hNoAmpRest j hBj
+
 end TypedTLA

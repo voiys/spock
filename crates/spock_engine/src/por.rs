@@ -479,9 +479,18 @@ impl<'p> MaskAnalyzer<'p> {
                 self.expr_reads(body, state_locals, reads, can_err, seen_fns);
             }
             ExprKind::SetOf { binders, filter, value } => {
+                // Multi-binder or `Domain::Type` comprehensions can exceed `MAX_ELEMENTS`
+                // and fail before yielding, so their reads (including ghost reads) must remain
+                // in the POR enabling closure (T80).
+                if binders.len() > 1 {
+                    *can_err = true;
+                }
                 for (_, d) in binders {
-                    if let Domain::Set(e) = d {
-                        self.expr_reads(e, state_locals, reads, can_err, seen_fns);
+                    match d {
+                        Domain::Set(e) => {
+                            self.expr_reads(e, state_locals, reads, can_err, seen_fns);
+                        }
+                        Domain::Type(_) => *can_err = true,
                     }
                 }
                 if let Some(f) = filter {
@@ -490,8 +499,11 @@ impl<'p> MaskAnalyzer<'p> {
                 self.expr_reads(value, state_locals, reads, can_err, seen_fns);
             }
             ExprKind::MapOf { domain, value, .. } => {
-                if let Domain::Set(e) = &**domain {
-                    self.expr_reads(e, state_locals, reads, can_err, seen_fns);
+                match &**domain {
+                    Domain::Set(e) => {
+                        self.expr_reads(e, state_locals, reads, can_err, seen_fns);
+                    }
+                    Domain::Type(_) => *can_err = true,
                 }
                 self.expr_reads(value, state_locals, reads, can_err, seen_fns);
             }

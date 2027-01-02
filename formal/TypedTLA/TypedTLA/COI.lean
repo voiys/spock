@@ -412,4 +412,18 @@ theorem coi_dead_guard_violation_counterexample :
   · intro s hr; rw [heq s hr]
   · exact ⟨true, .step (.init rfl) (Or.inl rfl), by decide⟩
 
+/-- **Fallible Dead-Write Sharpness Witness (T81):**
+When a dead-field RHS can fail (returning `none` for an evaluation/build-limit error), erasing
+that write violates `CoiValid.next_lift`: the projected system `M_L` has a safe self-step from
+`l = true`, whereas the concrete partial transition `nextOpt (true, false) = none` raises an
+error and admits NO concrete lift! -/
+theorem coi_fallible_dead_write_breaks_lift :
+    let nextOpt : (Bool × Bool) → Option (Bool × Bool) :=
+      fun s => if s.1 then none else some s
+    let M_L : TransitionSystem Bool :=
+      { init := fun l => l = true
+        next := fun l l' => l' = l }
+    M_L.next true true ∧ (∀ d, nextOpt (true, d) = none) := by
+  exact ⟨rfl, fun _ => rfl⟩
+
 end TypedTLA

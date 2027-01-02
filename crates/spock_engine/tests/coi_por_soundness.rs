@@ -657,3 +657,70 @@ model m {
         );
     }
 }
+
+#[test]
+fn por_preserves_ghost_enabled_multi_binder_setof_build_limit_error() {
+    // Regression for T80: arm 2 evaluates a reversed-tuple 4097x4097 comprehension over ghost `#d`
+    // before a false `require`. POR must treat multi-binder `SetOf` as error-capable so `#d`'s
+    // writer stays in the enabling closure and cannot be skipped by arm 1.
+    let src = r#"
+struct State { locked: Bool, #d: Set<Int> }
+impl State {
+    action init() -> State { State { locked: false, #d: {1} } }
+    action next(self) -> State {
+        any {
+            {
+                require !self.locked;
+                State { ..self, locked: true }
+            },
+            {
+                require !self.locked;
+                let ignored = (1, 1) in { (j, i) for i in self.#d, j in self.#d };
+                require self.locked;
+                self
+            },
+            State { ..self, #d: 1..=4097 }
+        }
+    }
+}
+model m {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+}
+"#;
+    let out = assert_all_modes_agree(src, "m");
+    assert!(
+        matches!(&out, Outcome::Error { message, .. } if message.contains("more elements than spock builds")),
+        "expected SetOf build-limit error across all modes, got {out:?}"
+    );
+}
+
+#[test]
+fn coi_preserves_dead_field_multi_binder_setof_build_limit_error() {
+    // Regression for T81: writing an oversized multi-binder `SetOf` into a dead field must not
+    // be erased by COI because evaluating the comprehension raises a build-limit error.
+    let src = r#"
+struct State { d: Set<Int>, discarded: Bool }
+impl State {
+    action init() -> State { State { d: 1..=4097, discarded: false } }
+    action next(self) -> State {
+        State {
+            ..self,
+            discarded: (1, 1) in { (j, i) for i in self.d, j in self.d }
+        }
+    }
+    fn ok(self) -> Bool { self.d.len() == 4097 }
+}
+model m {
+    init = State::init;
+    next = State::next;
+    invariants = [State::ok];
+}
+"#;
+    let out = assert_all_modes_agree(src, "m");
+    assert!(
+        matches!(&out, Outcome::Error { message, .. } if message.contains("more elements than spock builds")),
+        "expected SetOf build-limit error across all modes, got {out:?}"
+    );
+}
