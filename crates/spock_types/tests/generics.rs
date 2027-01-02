@@ -630,3 +630,118 @@ model m { init = S::init; next = S::next; invariants = [S::ok]; }
     assert!(fail(&pinned).contains("ambiguous implementation Mem"));
     ok(&pinned.replace("= Mem;", "= Mem<Int>;"));
 }
+
+#[test]
+fn generic_trait_discovery_and_bindings_resolve_type_aliases() {
+    let base = r#"
+type MyInt = Int;
+trait Boxed<T> {
+    action init() -> Self;
+    fn ok(&self) -> Bool;
+}
+struct Good { x: 0..=1 }
+impl Boxed<Int> for Good {
+    action init() -> Self { Good { x: 0 } }
+    fn ok(&self) -> Bool { true }
+}
+struct Bad { x: 0..=1 }
+impl Boxed<Int> for Bad {
+    action init() -> Self { Bad { x: 1 } }
+    fn ok(&self) -> Bool { false }
+}
+"#;
+
+    // 1. Field uses alias `MyInt`, model pins concrete `Int` -> stays pinned as `["m"]`.
+    let pin_concrete = format!(
+        "{base}
+struct State {{ b: any Boxed<MyInt> }}
+impl State {{
+    action init() -> State {{ let b: any Boxed<MyInt> = Boxed::init(); State {{ b }} }}
+    action next(self) -> State {{ self }}
+    fn inv(self) -> Bool {{ self.b.ok() }}
+}}
+model m {{ type Boxed<Int> = Good; init = State::init; next = State::next; invariants = [State::inv]; }}"
+    );
+    assert_eq!(models(&parse(&pin_concrete).unwrap()), vec!["m"]);
+    let p = ok_model(&pin_concrete, "m");
+    assert_eq!(p.show(p.state_fields()[0].ty), "Good");
+
+    // 2. Field uses concrete `Int`, model pins alias `MyInt` -> stays pinned as `["m"]`.
+    let pin_alias = format!(
+        "{base}
+struct State {{ b: any Boxed<Int> }}
+impl State {{
+    action init() -> State {{ let b: any Boxed<Int> = Boxed::init(); State {{ b }} }}
+    action next(self) -> State {{ self }}
+    fn inv(self) -> Bool {{ self.b.ok() }}
+}}
+model m {{ type Boxed<MyInt> = Good; init = State::init; next = State::next; invariants = [State::inv]; }}"
+    );
+    assert_eq!(models(&parse(&pin_alias).unwrap()), vec!["m"]);
+    let p = ok_model(&pin_alias, "m");
+    assert_eq!(p.show(p.state_fields()[0].ty), "Good");
+
+    // 3. Unpinned with alias expands to both impls, and selecting `Bad` binds `Bad`.
+    let unpinned = format!(
+        "{base}
+struct State {{ b: any Boxed<MyInt> }}
+impl State {{
+    action init() -> State {{ let b: any Boxed<MyInt> = Boxed::init(); State {{ b }} }}
+    action next(self) -> State {{ self }}
+    fn inv(self) -> Bool {{ self.b.ok() }}
+}}
+model m {{ init = State::init; next = State::next; invariants = [State::inv]; }}"
+    );
+    let expanded = models(&parse(&unpinned).unwrap());
+    assert_eq!(expanded, vec!["m[Boxed<MyInt>=Good]", "m[Boxed<MyInt>=Bad]"]);
+    let p_good = ok_model(&unpinned, "m[Boxed<MyInt>=Good]");
+    assert_eq!(p_good.show(p_good.state_fields()[0].ty), "Good");
+    let p_bad = ok_model(&unpinned, "m[Boxed<MyInt>=Bad]");
+    assert_eq!(p_bad.show(p_bad.state_fields()[0].ty), "Bad");
+
+    // 4. Duplicate fields `any Boxed<Int>` and `any Boxed<MyInt>` deduplicate to 2 models (not 4),
+    //    and CLI binding `m[Boxed<MyInt>=Bad]` binds `Bad` even though `Boxed<Int>` comes first.
+    let dedup = format!(
+        "{base}
+struct State {{ a: any Boxed<Int>, b: any Boxed<MyInt> }}
+impl State {{
+    action init() -> State {{
+        let a: any Boxed<Int> = Boxed::init();
+        let b: any Boxed<MyInt> = Boxed::init();
+        State {{ a, b }}
+    }}
+    action next(self) -> State {{ self }}
+}}
+model m {{ init = State::init; next = State::next; }}"
+    );
+    assert_eq!(
+        models(&parse(&dedup).unwrap()),
+        vec!["m[Boxed<Int>=Good]", "m[Boxed<Int>=Bad]"]
+    );
+    let p_alias_bind = ok_model(&dedup, "m[Boxed<MyInt>=Bad]");
+    assert_eq!(p_alias_bind.show(p_alias_bind.state_fields()[0].ty), "Bad");
+    assert_eq!(p_alias_bind.show(p_alias_bind.state_fields()[1].ty), "Bad");
+    let conflict =
+        lower(&parse(&dedup).unwrap(), "test.spock", Some("m[Boxed<Int>=Good, Boxed<MyInt>=Bad]"))
+            .unwrap_err();
+    assert!(conflict.iter().any(|d| d.message.contains("conflicting bindings")), "{conflict:?}");
+
+    // 5. Type alias directly to `any Boxed<MyInt>` expands unpinned and respects concrete pin.
+    let via_alias = format!(
+        "{base}
+type BoxAlias = any Boxed<MyInt>;
+struct State {{ b: BoxAlias }}
+impl State {{
+    action init() -> State {{ let b: BoxAlias = Boxed::init(); State {{ b }} }}
+    action next(self) -> State {{ self }}
+}}
+model unpinned {{ init = State::init; next = State::next; }}
+model pinned {{ ..unpinned; type Boxed<Int> = Good; }}"
+    );
+    let ms = models(&parse(&via_alias).unwrap());
+    assert_eq!(ms, vec!["unpinned[Boxed<MyInt>=Good]", "unpinned[Boxed<MyInt>=Bad]", "pinned"]);
+    let p_bad = ok_model(&via_alias, "unpinned[Boxed<MyInt>=Bad]");
+    assert_eq!(p_bad.show(p_bad.state_fields()[0].ty), "Bad");
+    let p_pin = ok_model(&via_alias, "pinned");
+    assert_eq!(p_pin.show(p_pin.state_fields()[0].ty), "Good");
+}

@@ -166,48 +166,6 @@ fn resolved_name(units: &[Unit<'_>], start: usize, path: &ast::Path) -> (usize, 
     (unit, format!("{}{}", units[unit].prefix, text.join("::")))
 }
 
-pub(super) fn ast_type_label(units: &[Unit<'_>], unit: usize, t: &TypeExpr) -> String {
-    match &t.kind {
-        TypeExprKind::Path(path, args) => {
-            let base = if path.segments.len() == 1
-                && matches!(
-                    path.last().text.as_str(),
-                    "Bool" | "Int" | "Nat" | "Set" | "Seq" | "Option" | "Map"
-                ) {
-                path.last().text.clone()
-            } else {
-                qualify_in_units(units, unit, path)
-            };
-            if args.is_empty() {
-                base
-            } else {
-                let inner: Vec<String> =
-                    args.iter().map(|a| ast_type_label(units, unit, a)).collect();
-                format!("{base}<{}>", inner.join(", "))
-            }
-        }
-        TypeExprKind::AnyTrait(path, args) => {
-            let base = qualify_in_units(units, unit, path);
-            if args.is_empty() {
-                format!("any {base}")
-            } else {
-                let inner: Vec<String> =
-                    args.iter().map(|a| ast_type_label(units, unit, a)).collect();
-                format!("any {base}<{}>", inner.join(", "))
-            }
-        }
-        TypeExprKind::Tuple(items) => {
-            let inner: Vec<String> = items.iter().map(|a| ast_type_label(units, unit, a)).collect();
-            format!("({})", inner.join(", "))
-        }
-        TypeExprKind::Range { .. } => "Range".to_owned(),
-        TypeExprKind::Fn { params, ret } => {
-            let ps: Vec<String> = params.iter().map(|p| ast_type_label(units, unit, p)).collect();
-            format!("fn({}) -> {}", ps.join(", "), ast_type_label(units, unit, ret))
-        }
-    }
-}
-
 // Intern type arguments for matching. Keep spelling for display separate from
 // identity so nested and repeated parameters do not depend on formatting.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -221,18 +179,24 @@ enum Label {
     // Retain the written trait argument even when the module prefix is
     // absent from the built-in's concrete identity.
     BitVec(String, ir::bitvec::BitVecType),
+    Float(String, ir::float::FloatType),
 }
 
 #[derive(Default)]
-struct TypeLabels {
+struct TypeLabels<'a> {
     ids: HashMap<Label, LabelId>,
     nodes: Vec<Label>,
     resolved: HashMap<LabelId, LabelId>,
     active: HashSet<String>,
-    aliases: HashMap<String, (usize, usize)>,
+    /// Qualified transparent aliases and parameterized-`use` type givens:
+    /// `qname -> (declaring_unit, target_type_expr, type_params)`.
+    aliases: HashMap<String, (usize, &'a TypeExpr, &'a [ast::Ident])>,
+    /// User-declared type/struct qualified names (so shadowable built-ins like `Char`, `String`,
+    /// `Rational`, `Result` are only treated as built-ins when not shadowed).
+    user_types: HashSet<String>,
 }
 
-impl TypeLabels {
+impl<'a> TypeLabels<'a> {
     fn display(&self, base: &str, args: &[LabelId]) -> String {
         if args.is_empty() {
             return base.to_owned();
@@ -244,7 +208,7 @@ impl TypeLabels {
     // Keep the short name when it uniquely identifies a specialization.
     fn implementation_name(
         &mut self,
-        units: &[Unit<'_>],
+        units: &[Unit<'a>],
         unit: usize,
         imp: &ast::ImplItem,
         subst: &HashMap<String, LabelId>,
@@ -268,7 +232,7 @@ impl TypeLabels {
         crate::grow_stack(|| match &self.nodes[id.0] {
             Label::Named(name, args) if args.is_empty() => name.clone(),
             Label::Named(name, args) => format!("{name}<{}>", list(args)),
-            Label::BitVec(written, _) => written.clone(),
+            Label::BitVec(written, _) | Label::Float(written, _) => written.clone(),
             Label::Tuple(items) => format!("({})", list(items)),
             Label::Function(params, ret) => {
                 format!("fn({}) -> {}", list(params), self.render(*ret))
@@ -278,12 +242,11 @@ impl TypeLabels {
 
     fn intern(
         &mut self,
-        units: &[Unit<'_>],
+        units: &[Unit<'a>],
         unit: usize,
         t: &TypeExpr,
         subst: &HashMap<String, LabelId>,
     ) -> LabelId {
-        let mut child = |ty: &TypeExpr| self.intern(units, unit, ty, subst);
         let node = match &t.kind {
             TypeExprKind::Path(path, args) => {
                 if args.is_empty()
@@ -292,16 +255,22 @@ impl TypeLabels {
                 {
                     return actual;
                 }
-                let (target, base) = if path.segments.len() == 1
-                    && matches!(
+                let local_qname = format!("{}{}", units[unit].prefix, path.last().text);
+                let is_builtin = path.segments.len() == 1
+                    && (matches!(
                         path.last().text.as_str(),
                         "Bool" | "Int" | "Nat" | "Set" | "Seq" | "Option" | "Map"
-                    ) {
+                    ) || (matches!(
+                        path.last().text.as_str(),
+                        "Char" | "String" | "Rational" | "Result"
+                    ) && !self.user_types.contains(&local_qname)
+                        && !units[unit].imported_items.contains_key(&path.last().text)));
+                let (target, base) = if is_builtin {
                     (unit, path.last().text.clone())
                 } else {
                     resolved_name(units, unit, path)
                 };
-                // As in lowering, a selective import can bind a bit-vector spelling.
+                // As in lowering, a selective import can bind a bit-vector or float spelling.
                 // Only a name resolved in the current unit can denote the built-in.
                 if target == unit
                     && args.is_empty()
@@ -309,15 +278,26 @@ impl TypeLabels {
                     && let Ok(fixed) = path.last().text.parse::<ir::bitvec::BitVecType>()
                 {
                     Label::BitVec(base, fixed)
+                } else if target == unit
+                    && args.is_empty()
+                    && path.segments.len() == 1
+                    && let Ok(ft) = path.last().text.parse::<ir::float::FloatType>()
+                {
+                    Label::Float(base, ft)
                 } else {
-                    Label::Named(base, args.iter().map(child).collect())
+                    let args = args.iter().map(|ty| self.intern(units, unit, ty, subst)).collect();
+                    Label::Named(base, args)
                 }
             }
             TypeExprKind::AnyTrait(path, args) => {
                 let base = qualify_in_units(units, unit, path);
-                Label::Named(format!("any {base}"), args.iter().map(child).collect())
+                let args = args.iter().map(|ty| self.intern(units, unit, ty, subst)).collect();
+                Label::Named(format!("any {base}"), args)
             }
-            TypeExprKind::Tuple(items) => Label::Tuple(items.iter().map(child).collect()),
+            TypeExprKind::Tuple(items) => {
+                let items = items.iter().map(|ty| self.intern(units, unit, ty, subst)).collect();
+                Label::Tuple(items)
+            }
             TypeExprKind::Range { lo, hi, inclusive } => {
                 // Use the same closed bounds as pins, fields and impls.
                 let lo = crate::lower::bound_text(lo, None);
@@ -325,7 +305,9 @@ impl TypeLabels {
                 Label::Named(format!("{lo}..={hi}"), Vec::new())
             }
             TypeExprKind::Fn { params, ret } => {
-                Label::Function(params.iter().map(&mut child).collect(), child(ret))
+                let params = params.iter().map(|ty| self.intern(units, unit, ty, subst)).collect();
+                let ret = self.intern(units, unit, ret, subst);
+                Label::Function(params, ret)
             }
         };
         self.node(node)
@@ -342,7 +324,7 @@ impl TypeLabels {
     // Written labels remain available for display. Compare arguments by
     // expanding only transparent aliases, in their declaration scopes.
     // Keep the result interned too: a substitution can repeat a large tree.
-    fn resolve(&mut self, units: &[Unit<'_>], id: LabelId) -> LabelId {
+    fn resolve(&mut self, units: &[Unit<'a>], id: LabelId) -> LabelId {
         if let Some(&resolved) = self.resolved.get(&id) {
             return resolved;
         }
@@ -354,15 +336,12 @@ impl TypeLabels {
             let node = match original {
                 Label::Named(name, args) => {
                     let args = children(args);
-                    if let Some(&(unit, index)) = self.aliases.get(&name)
-                        && let Item::Type(alias) = &units[unit].file.items[index]
-                        && let ast::TypeDef::Alias(target) = &alias.def
-                        && alias.type_params.len() == args.len()
+                    if let Some(&(unit, target, type_params)) = self.aliases.get(&name)
+                        && type_params.len() == args.len()
                         // Invalid cycles are diagnosed by lowering.
                         && self.active.insert(name.clone())
                     {
-                        let subst =
-                            alias.type_params.iter().map(|p| p.text.clone()).zip(args).collect();
+                        let subst = type_params.iter().map(|p| p.text.clone()).zip(args).collect();
                         let target = self.intern(units, unit, target, &subst);
                         let result = self.resolve(units, target);
                         self.active.remove(&name);
@@ -371,6 +350,7 @@ impl TypeLabels {
                     Label::Named(name, args)
                 }
                 Label::BitVec(_, fixed) => Label::BitVec(fixed.to_string(), fixed),
+                Label::Float(_, ft) => Label::Float(ft.to_string(), ft),
                 Label::Tuple(args) => Label::Tuple(children(args)),
                 Label::Function(args, ret) => {
                     Label::Function(children(args), self.resolve(units, ret))
@@ -383,25 +363,39 @@ impl TypeLabels {
     }
 }
 
-fn expand_models_units(units: &[Unit<'_>]) -> Vec<String> {
+fn expand_models_units<'a>(units: &[Unit<'a>]) -> Vec<String> {
     // base_trait_key -> list of (imp_unit, impl_item, short_ty_key)
-    let mut impls_by_trait: HashMap<String, Vec<(usize, &ast::ImplItem, String)>> = HashMap::new();
-    let mut structs: HashMap<String, (usize, &ast::StructItem)> = HashMap::new();
-    let mut specs: HashMap<String, (usize, &ast::SpecItem)> = HashMap::new();
-    let mut fn_rets: HashMap<String, (usize, &TypeExpr)> = HashMap::new();
-    let mut model_map: HashMap<&str, &ast::ModelItem> = HashMap::new();
+    let mut impls_by_trait: HashMap<String, Vec<(usize, &'a ast::ImplItem, String)>> =
+        HashMap::new();
+    let mut structs: HashMap<String, (usize, &'a ast::StructItem)> = HashMap::new();
+    let mut specs: HashMap<String, (usize, &'a ast::SpecItem)> = HashMap::new();
+    let mut fn_rets: HashMap<String, (usize, &'a TypeExpr)> = HashMap::new();
+    let mut model_map: HashMap<&'a str, &'a ast::ModelItem> = HashMap::new();
     let mut names = TypeLabels::default();
-    let mut model_list: Vec<&ast::ModelItem> = Vec::new();
+    let mut model_list: Vec<&'a ast::ModelItem> = Vec::new();
 
     for (u_idx, unit) in units.iter().enumerate() {
         let q = |name: &str| format!("{}{name}", unit.prefix);
-        for (item_idx, item) in unit.file.items.iter().enumerate() {
+        if let Some((use_item, parent)) = unit.used {
+            for given in &use_item.givens {
+                if let ast::Given::Type { name, ty, .. } = given {
+                    names.aliases.insert(q(&name.text), (parent, ty, &[]));
+                }
+            }
+        }
+        for item in &unit.file.items {
             match item {
-                Item::Type(t) if matches!(t.def, ast::TypeDef::Alias(_)) => {
-                    names.aliases.insert(q(&t.name.text), (u_idx, item_idx));
+                Item::Type(t) => {
+                    let qname = q(&t.name.text);
+                    names.user_types.insert(qname.clone());
+                    if let ast::TypeDef::Alias(target) = &t.def {
+                        names.aliases.insert(qname, (u_idx, target, t.type_params.as_slice()));
+                    }
                 }
                 Item::Struct(s) => {
-                    structs.insert(q(&s.name.text), (u_idx, s));
+                    let qname = q(&s.name.text);
+                    names.user_types.insert(qname.clone());
+                    structs.insert(qname, (u_idx, s));
                 }
                 Item::Spec(s) => {
                     specs.insert(q(&s.name.text), (u_idx, s));
@@ -443,47 +437,76 @@ fn expand_models_units(units: &[Unit<'_>]) -> Vec<String> {
 
     let mut out = Vec::new();
     for m in model_list {
-        let (init_expr, pinned) = resolve_model_traits(units, m, &model_map, &specs);
+        let (init_expr, pinned) = resolve_model_traits(units, m, &model_map, &specs, &mut names);
         let mut used_traits = Vec::new();
         if let Some((init_unit, init_expr)) = init_expr {
-            let root_struct = match &init_expr.kind {
+            let mut seen_structs = HashSet::new();
+            let mut seen_aliases = HashSet::new();
+            match &init_expr.kind {
                 ast::ExprKind::Path(path) => {
                     let qpath = qualify_in_units(units, init_unit, path);
-                    fn_rets
-                        .get(&qpath)
-                        .and_then(|(ru, ret)| match &ret.kind {
-                            TypeExprKind::Path(p, _) => Some(qualify_in_units(units, *ru, p)),
-                            _ => None,
+                    if let Some(&(ru, ret)) = fn_rets.get(&qpath) {
+                        collect_type_traits(
+                            units,
+                            ru,
+                            ret,
+                            &HashMap::new(),
+                            &structs,
+                            &mut names,
+                            &mut seen_structs,
+                            &mut seen_aliases,
+                            &mut used_traits,
+                        );
+                    } else if let Some((prefix, _)) = qpath.rsplit_once("::") {
+                        collect_struct_traits(
+                            units,
+                            prefix,
+                            &[],
+                            &structs,
+                            &mut names,
+                            &mut seen_structs,
+                            &mut seen_aliases,
+                            &mut used_traits,
+                        );
+                    }
+                }
+                ast::ExprKind::GenericPath { path, type_args, .. } => {
+                    let qpath = qualify_in_units(units, init_unit, path);
+                    let resolved_args: Vec<LabelId> = type_args
+                        .iter()
+                        .map(|a| {
+                            let written = names.intern(units, init_unit, a, &HashMap::new());
+                            names.resolve(units, written)
                         })
-                        .or_else(|| qpath.rsplit_once("::").map(|(prefix, _)| prefix.to_owned()))
+                        .collect();
+                    collect_struct_traits(
+                        units,
+                        &qpath,
+                        &resolved_args,
+                        &structs,
+                        &mut names,
+                        &mut seen_structs,
+                        &mut seen_aliases,
+                        &mut used_traits,
+                    );
                 }
-                ast::ExprKind::GenericPath { path, .. } => {
-                    Some(qualify_in_units(units, init_unit, path))
-                }
-                _ => None,
-            };
-            if let Some(name) = root_struct {
-                let mut seen_structs = HashSet::new();
-                collect_struct_traits(units, &name, &structs, &mut seen_structs, &mut used_traits);
+                _ => {}
             }
         }
         let unpinned: Vec<(String, Vec<String>)> = used_traits
             .into_iter()
-            .filter(|(disp, base, _)| !pinned.contains(disp) && !pinned.contains(base))
-            .map(|(disp, base, (unit, args))| {
-                let arg_labels: Vec<_> = args
-                    .iter()
-                    .map(|arg| {
-                        let written = names.intern(units, unit, arg, &HashMap::new());
-                        names.resolve(units, written)
-                    })
-                    .collect();
+            .filter(|u| {
+                !pinned.contains(&(u.base.clone(), u.resolved_args.clone()))
+                    && !pinned.contains(&(u.base.clone(), Vec::new()))
+            })
+            .map(|u| {
                 // A short name is sufficient only among the implementations of
                 // this particular instance. Keep the impl substitution for collisions.
                 let mut matches = Vec::new();
                 let mut counts = HashMap::new();
-                for (iu, imp, key) in impls_by_trait.get(&base).into_iter().flatten() {
-                    if let Some(subst) = impl_substitution(units, &mut names, *iu, imp, &arg_labels)
+                for (iu, imp, key) in impls_by_trait.get(&u.base).into_iter().flatten() {
+                    if let Some(subst) =
+                        impl_substitution(units, &mut names, *iu, imp, &u.resolved_args)
                     {
                         *counts.entry(key).or_insert(0usize) += 1;
                         matches.push((*iu, *imp, key, subst));
@@ -500,7 +523,7 @@ fn expand_models_units(units: &[Unit<'_>]) -> Vec<String> {
                         matching.push(choice);
                     }
                 }
-                (disp, matching)
+                (u.disp, matching)
             })
             .collect();
         if unpinned.is_empty() || unpinned.iter().any(|(_, list)| list.is_empty()) {
@@ -527,9 +550,9 @@ fn expand_models_units(units: &[Unit<'_>]) -> Vec<String> {
     out
 }
 
-fn impl_substitution(
-    units: &[Unit<'_>],
-    names: &mut TypeLabels,
+fn impl_substitution<'a>(
+    units: &[Unit<'a>],
+    names: &mut TypeLabels<'a>,
     imp_unit: usize,
     imp: &ast::ImplItem,
     arg_labels: &[LabelId],
@@ -554,14 +577,19 @@ fn impl_substitution(
     result
 }
 
-type UsedTrait<'a> = (String, String, (usize, &'a [TypeExpr]));
+struct UsedTrait {
+    disp: String,
+    base: String,
+    resolved_args: Vec<LabelId>,
+}
 
 fn resolve_model_traits<'a>(
     units: &[Unit<'a>],
     model: &'a ast::ModelItem,
     models: &HashMap<&'a str, &'a ast::ModelItem>,
     specs: &HashMap<String, (usize, &'a ast::SpecItem)>,
-) -> (Option<(usize, &'a ast::Expr)>, HashSet<String>) {
+    names: &mut TypeLabels<'a>,
+) -> (Option<(usize, &'a ast::Expr)>, HashSet<(String, Vec<LabelId>)>) {
     let mut chain = Vec::new();
     let mut seen = HashSet::new();
     let mut cur = Some(model);
@@ -574,19 +602,20 @@ fn resolve_model_traits<'a>(
     }
     chain.reverse();
     let mut init_expr: Option<(usize, &'a ast::Expr)> = None;
-    let mut pinned: HashSet<String> = HashSet::new();
+    let mut pinned: HashSet<(String, Vec<LabelId>)> = HashSet::new();
     for m in chain {
         for entry in &m.entries {
             match entry {
                 ast::ModelEntry::Type { ty, ty_args, .. } => {
                     let base = qualify_in_units(units, 0, ty);
-                    if ty_args.is_empty() {
-                        pinned.insert(base);
-                    } else {
-                        let args: Vec<String> =
-                            ty_args.iter().map(|a| ast_type_label(units, 0, a)).collect();
-                        pinned.insert(format!("{base}<{}>", args.join(", ")));
-                    }
+                    let resolved_args: Vec<LabelId> = ty_args
+                        .iter()
+                        .map(|a| {
+                            let written = names.intern(units, 0, a, &HashMap::new());
+                            names.resolve(units, written)
+                        })
+                        .collect();
+                    pinned.insert((base, resolved_args));
                 }
                 ast::ModelEntry::Set { key, value, .. } if key.text == "init" => {
                     init_expr = Some((0, value));
@@ -610,64 +639,170 @@ fn resolve_model_traits<'a>(
     (init_expr, pinned)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_struct_traits<'a>(
     units: &[Unit<'a>],
     name: &str,
+    struct_args: &[LabelId],
     structs: &HashMap<String, (usize, &'a ast::StructItem)>,
-    seen: &mut HashSet<String>,
-    out: &mut Vec<UsedTrait<'a>>,
+    names: &mut TypeLabels<'a>,
+    seen_structs: &mut HashSet<(String, Vec<LabelId>)>,
+    seen_aliases: &mut HashSet<String>,
+    out: &mut Vec<UsedTrait>,
 ) {
-    if !seen.insert(name.to_owned()) {
+    if !seen_structs.insert((name.to_owned(), struct_args.to_vec())) {
         return;
     }
-    let Some((u_idx, s)) = structs.get(name) else { return };
+    let Some(&(u_idx, s)) = structs.get(name) else { return };
+    let subst: HashMap<String, LabelId> = if s.type_params.len() == struct_args.len() {
+        s.type_params.iter().map(|p| p.text.clone()).zip(struct_args.iter().copied()).collect()
+    } else {
+        HashMap::new()
+    };
     for f in &s.fields {
-        collect_type_traits(units, *u_idx, &f.ty, structs, seen, out);
+        collect_type_traits(
+            units,
+            u_idx,
+            &f.ty,
+            &subst,
+            structs,
+            names,
+            seen_structs,
+            seen_aliases,
+            out,
+        );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_type_traits<'a>(
     units: &[Unit<'a>],
     unit: usize,
     ty: &'a TypeExpr,
+    subst: &HashMap<String, LabelId>,
     structs: &HashMap<String, (usize, &'a ast::StructItem)>,
-    seen: &mut HashSet<String>,
-    out: &mut Vec<UsedTrait<'a>>,
+    names: &mut TypeLabels<'a>,
+    seen_structs: &mut HashSet<(String, Vec<LabelId>)>,
+    seen_aliases: &mut HashSet<String>,
+    out: &mut Vec<UsedTrait>,
 ) {
-    match &ty.kind {
+    crate::grow_stack(|| match &ty.kind {
         TypeExprKind::AnyTrait(path, args) => {
             let base = qualify_in_units(units, unit, path);
-            let arg_labels: Vec<String> =
-                args.iter().map(|a| ast_type_label(units, unit, a)).collect();
-            let disp = if arg_labels.is_empty() {
-                base.clone()
-            } else {
-                format!("{base}<{}>", arg_labels.join(", "))
-            };
-            if !out.iter().any(|(d, _, _)| d == &disp) {
-                out.push((disp, base, (unit, args)));
+            let written_args: Vec<LabelId> =
+                args.iter().map(|a| names.intern(units, unit, a, subst)).collect();
+            let resolved_args: Vec<LabelId> =
+                written_args.iter().map(|&id| names.resolve(units, id)).collect();
+            let disp = names.display(&base, &written_args);
+            if !out.iter().any(|u| u.base == base && u.resolved_args == resolved_args) {
+                out.push(UsedTrait { disp, base, resolved_args });
             }
         }
         TypeExprKind::Path(path, args) => {
+            if args.is_empty()
+                && path.segments.len() == 1
+                && subst.contains_key(&path.last().text)
+            {
+                return;
+            }
             let qname = qualify_in_units(units, unit, path);
-            collect_struct_traits(units, &qname, structs, seen, out);
+            if let Some(&(au, target, type_params)) = names.aliases.get(&qname)
+                && type_params.len() == args.len()
+                && seen_aliases.insert(qname.clone())
+            {
+                let alias_subst: HashMap<String, LabelId> = type_params
+                    .iter()
+                    .zip(args.iter())
+                    .map(|(p, a)| (p.text.clone(), names.intern(units, unit, a, subst)))
+                    .collect();
+                collect_type_traits(
+                    units,
+                    au,
+                    target,
+                    &alias_subst,
+                    structs,
+                    names,
+                    seen_structs,
+                    seen_aliases,
+                    out,
+                );
+                seen_aliases.remove(&qname);
+            } else if structs.contains_key(&qname) {
+                let struct_args: Vec<LabelId> = args
+                    .iter()
+                    .map(|a| {
+                        let written = names.intern(units, unit, a, subst);
+                        names.resolve(units, written)
+                    })
+                    .collect();
+                collect_struct_traits(
+                    units,
+                    &qname,
+                    &struct_args,
+                    structs,
+                    names,
+                    seen_structs,
+                    seen_aliases,
+                    out,
+                );
+            }
             for a in args {
-                collect_type_traits(units, unit, a, structs, seen, out);
+                collect_type_traits(
+                    units,
+                    unit,
+                    a,
+                    subst,
+                    structs,
+                    names,
+                    seen_structs,
+                    seen_aliases,
+                    out,
+                );
             }
         }
         TypeExprKind::Tuple(items) => {
             for i in items {
-                collect_type_traits(units, unit, i, structs, seen, out);
+                collect_type_traits(
+                    units,
+                    unit,
+                    i,
+                    subst,
+                    structs,
+                    names,
+                    seen_structs,
+                    seen_aliases,
+                    out,
+                );
             }
         }
         TypeExprKind::Range { .. } => {}
         TypeExprKind::Fn { params, ret } => {
             for p in params {
-                collect_type_traits(units, unit, p, structs, seen, out);
+                collect_type_traits(
+                    units,
+                    unit,
+                    p,
+                    subst,
+                    structs,
+                    names,
+                    seen_structs,
+                    seen_aliases,
+                    out,
+                );
             }
-            collect_type_traits(units, unit, ret, structs, seen, out);
+            collect_type_traits(
+                units,
+                unit,
+                ret,
+                subst,
+                structs,
+                names,
+                seen_structs,
+                seen_aliases,
+                out,
+            );
         }
-    }
+    });
 }
 
 pub(super) fn trait_impl_key(ty_key: &str, trait_key: &str, method: &str) -> String {

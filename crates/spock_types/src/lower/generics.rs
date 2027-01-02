@@ -508,15 +508,65 @@ impl<'a> Lowerer<'a> {
             }
         }
 
-        let ast_args: Vec<String> =
-            args.iter().map(|a| super::traits::ast_type_label(&self.units, self.cur, a)).collect();
-        let ast_inst_key = format!("{base_key}<{}>", ast_args.join(", "));
-        let name_binding = self
-            .trait_bindings
-            .get(&inst_key)
-            .or_else(|| self.trait_bindings.get(&ast_inst_key))
-            .or_else(|| self.trait_bindings.get(&base_key))
-            .cloned();
+        let mut name_binding: Option<String> = None;
+        let mut matched_key: Option<String> = None;
+        if !self.trait_bindings.is_empty() {
+            let prefix = format!("{base_key}<");
+            let bindings: Vec<(String, String)> =
+                self.trait_bindings.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            for (bk, bv) in bindings {
+                let matches = if bk == inst_key {
+                    true
+                } else if bk.starts_with(&prefix) {
+                    let src = format!("type __T = any {bk};");
+                    spock_syntax::parse(&src).ok().is_some_and(|parsed| {
+                        let [ast::Item::Type(ast::TypeItem {
+                            def:
+                                ast::TypeDef::Alias(TypeExpr {
+                                    kind: TypeExprKind::AnyTrait(_, parsed_args),
+                                    ..
+                                }),
+                            ..
+                        })] = parsed.items.as_slice()
+                        else {
+                            return false;
+                        };
+                        if parsed_args.len() != arg_tys.len() {
+                            return false;
+                        }
+                        let parsed_tys: R<Vec<Ty>> = self.in_unit(0, |this| {
+                            let prev_self = this.self_ty.take();
+                            let prev_subst = std::mem::take(&mut this.ty_subst);
+                            let res = parsed_args.iter().map(|a| this.ty(a)).collect();
+                            this.ty_subst = prev_subst;
+                            this.self_ty = prev_self;
+                            res
+                        });
+                        parsed_tys.ok().as_deref() == Some(arg_tys.as_slice())
+                    })
+                } else {
+                    false
+                };
+                if matches {
+                    if let Some(prev) = &name_binding
+                        && prev != &bv
+                    {
+                        return err(
+                            span,
+                            format!(
+                                "conflicting bindings for trait {inst_key}: {} ({prev}) and {bk} ({bv})",
+                                matched_key.as_deref().unwrap_or(&inst_key),
+                            ),
+                        );
+                    }
+                    name_binding = Some(bv);
+                    matched_key = Some(bk);
+                }
+            }
+            if name_binding.is_none() {
+                name_binding = self.trait_bindings.get(&base_key).cloned();
+            }
+        }
 
         let mut bound_id: Option<TypeId> = None;
         let mut bound_key: Option<String> = None;
