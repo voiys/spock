@@ -757,4 +757,46 @@ theorem ghost_only_stutter_liveness_counterexample :
       · exact absurd heq hne
       · exact ⟨m + 1, by simp [StateTemporalFormula.toTemporal, Satisfies, Behavior.drop, htrue]⟩
 
+/-! ### Part 5: Sequential Record-Update Semantics & Last-Write-Wins Soundness (T14, T48, T79) -/
+
+/-- Apply an ordered list of `(field, newVal)` updates sequentially (last-write-wins,
+    matching `lower.rs` flattening + `compile.rs` sequential evaluation). -/
+def applyUpdates {F V : Type} [DecidableEq F] : List (F × V) → (F → V) → (F → V)
+  | [], s => s
+  | (f, v) :: rest, s => applyUpdates rest (fun x => if x = f then v else s x)
+
+/-- Last-write-wins field lookup: the final value of field `f` in `applyUpdates us s`
+    is determined solely by the LAST entry targeting `f` (or `s f` if `f` is absent). -/
+theorem applyUpdates_last_write_wins {F V : Type} [DecidableEq F]
+    (us : List (F × V)) (s : F → V) (f : F) (v : V) :
+    applyUpdates (us ++ [(f, v)]) s f = v := by
+  induction us generalizing s with
+  | nil => simp [applyUpdates]
+  | cons u rest ih =>
+    rcases u with ⟨f', v'⟩
+    simp [applyUpdates, ih]
+
+/-- **Soundness of Last-Write-Wins Non-Ghost Change Detection (`last_write_differs_no_ghost_only_stutter`):**
+    If after processing all ordered updates in `us`, some visible field `f` (not ghost) has
+    final value `applyUpdates us s f ≠ s f`, then the resulting transition CANNOT be a
+    ghost-only stutter (satisfies `FairActionGhostAligned.no_ghost_only_stutter`!). -/
+theorem last_write_differs_no_ghost_only_stutter {F V : Type} [DecidableEq F]
+    (isGhost : F → Prop) (us : List (F × V)) (s : F → V)
+    (hDiff : ∃ f, ¬ isGhost f ∧ applyUpdates us s f ≠ s f) :
+    ¬ (∀ f, ¬ isGhost f → applyUpdates us s f = s f) := by
+  intro hall
+  rcases hDiff with ⟨f, hng, hne⟩
+  exact hne (hall f hng)
+
+/-- **Sharpness Witness for Overwritten Visible Writes (T79):**
+    An earlier visible write `(false, !s false)` followed by a restoring write `(false, s false)`
+    plus a ghost flip `(true, !s true)` leaves the visible field unchanged while flipping the
+    ghost bit — proving that any single-pass flag that sticks `true` on the first write
+    violates `no_ghost_only_stutter`! -/
+theorem overwritten_visible_write_is_ghost_only_stutter :
+    let s : Bool → Bool := fun _ => false
+    let us : List (Bool × Bool) := [(false, !s false), (false, s false), (true, !s true)]
+    applyUpdates us s false = s false ∧ applyUpdates us s true ≠ s true := by
+  decide
+
 end TypedTLA

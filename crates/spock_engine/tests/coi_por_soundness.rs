@@ -573,3 +573,87 @@ model own { ..weak; fairness = [weakly_fair(State::next)]; }
     assert_eq!(projected.dead_fields, ["#g"]);
     assert!(matches!(assert_all_modes_agree(src, "own"), Outcome::TemporalViolated { .. }));
 }
+
+#[test]
+fn ghost_erasure_keeps_ghost_live_across_let_alias_non_self_base_and_overwritten_write() {
+    // Regressions for T14 (`let s = self`), T48 (non-`self` record update base), and
+    // T79 (flattened nested update overwriting a visible change back to `self.done`).
+    // In every case, flipping `#g` forever satisfies WF(next) and violates `eventually(done)`.
+    let cases = [
+        (
+            "t14_let_alias",
+            r#"
+struct State { done: Bool, #g: Bool }
+impl State {
+    action init() -> State { State { done: false, #g: false } }
+    action next(self) -> State {
+        let s = self;
+        any { State { ..s, #g: !self.#g }, State { ..self, done: true } }
+    }
+    fn reached(self) -> Bool { self.done }
+    fn progress() -> Temporal { eventually(State::reached) }
+}
+model m {
+    init = State::init;
+    next = State::next;
+    fairness = [weakly_fair(State::next)];
+    properties = [State::progress];
+}
+"#,
+        ),
+        (
+            "t48_non_self_base",
+            r#"
+struct State { done: Bool, #g: Bool }
+impl State {
+    action init() -> State { State { done: false, #g: false } }
+    action next(self) -> State {
+        any {
+            State { ..(if self.done { State { done: true, #g: false } } else { self }), #g: !self.#g },
+            State { ..self, done: true }
+        }
+    }
+    fn reached(self) -> Bool { self.done }
+    fn progress() -> Temporal { eventually(State::reached) }
+}
+model m {
+    init = State::init;
+    next = State::next;
+    fairness = [weakly_fair(State::next)];
+    properties = [State::progress];
+}
+"#,
+        ),
+        (
+            "t79_overwritten_visible_write",
+            r#"
+struct State { done: Bool, #g: Bool }
+impl State {
+    action init() -> State { State { done: false, #g: false } }
+    action next(self) -> State {
+        any {
+            State { ..State { ..self, done: !self.done }, done: self.done, #g: !self.#g },
+            State { ..self, done: true }
+        }
+    }
+    fn reached(self) -> Bool { self.done }
+    fn progress() -> Temporal { eventually(State::reached) }
+}
+model m {
+    init = State::init;
+    next = State::next;
+    fairness = [weakly_fair(State::next)];
+    properties = [State::progress];
+}
+"#,
+        ),
+    ];
+
+    for (label, src) in cases {
+        let out = assert_all_modes_agree(src, "m");
+        assert!(
+            matches!(&out, Outcome::TemporalViolated { name, .. } if name == "State::progress"),
+            "{label}: expected State::progress violation across all modes, got {out:?}"
+        );
+    }
+}

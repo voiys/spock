@@ -1373,6 +1373,14 @@ impl<'p> CoiAnalyzer<'p> {
         }
     }
 
+    fn mark_all_ghost_live(&mut self, state_fields: &[crate::Field]) {
+        for (idx, field) in state_fields.iter().enumerate() {
+            if field.is_ghost() {
+                self.mark_live(idx);
+            }
+        }
+    }
+
     fn mark_ghost_only_step<'a>(
         &mut self,
         step: &'a Step,
@@ -1384,30 +1392,76 @@ impl<'p> CoiAnalyzer<'p> {
     ) {
         match step {
             Step::Stop | Step::Random { .. } => {}
-            Step::Bind { action, then, .. } => {
+            Step::Bind { local, action, args, then } => {
                 stack.push(*action);
-                self.mark_ghost_only_step(
-                    then,
+                // Standard tail delegation `self.helper(..)` yields `local` directly with every
+                // `State`-typed argument equal to `self`; `action` itself is audited via `stack`.
+                let all_state_args_are_self = args.iter().all(|a| {
+                    a.ty != self.state_ty
+                        || matches!(a.kind, ExprKind::Local(l) if state_locals.contains(&l))
+                });
+                let is_self_tail_bind = all_state_args_are_self
+                    && matches!(
+                        then.as_ref(),
+                        Step::Yield(Expr { kind: ExprKind::Local(r), .. }) if r == local
+                    );
+                if !is_self_tail_bind {
+                    self.mark_ghost_only_step(
+                        then,
+                        state_locals,
+                        state_fields,
+                        local_defs,
+                        conds,
+                        stack,
+                    );
+                }
+            }
+            Step::Yield(e) => {
+                self.mark_ghost_only_yield_expr(
+                    e,
                     state_locals,
                     state_fields,
                     local_defs,
                     conds,
-                    stack,
+                    0,
                 );
-            }
-            Step::Yield(e) => {
-                self.mark_ghost_only_yield_expr(e, state_locals, state_fields, local_defs, conds);
             }
             Step::Let { local, value, then } => {
                 let prev = local_defs.insert(*local, value);
-                self.mark_ghost_only_step(
-                    then,
-                    state_locals,
-                    state_fields,
-                    local_defs,
-                    conds,
-                    stack,
-                );
+                if value.ty == self.state_ty
+                    && matches!(value.kind, ExprKind::Local(l) if state_locals.contains(&l))
+                {
+                    let mut next_sl = state_locals.clone();
+                    next_sl.insert(*local);
+                    self.mark_ghost_only_step(
+                        then,
+                        &next_sl,
+                        state_fields,
+                        local_defs,
+                        conds,
+                        stack,
+                    );
+                } else if state_locals.contains(local) {
+                    let mut next_sl = state_locals.clone();
+                    next_sl.remove(local);
+                    self.mark_ghost_only_step(
+                        then,
+                        &next_sl,
+                        state_fields,
+                        local_defs,
+                        conds,
+                        stack,
+                    );
+                } else {
+                    self.mark_ghost_only_step(
+                        then,
+                        state_locals,
+                        state_fields,
+                        local_defs,
+                        conds,
+                        stack,
+                    );
+                }
                 if let Some(old) = prev {
                     local_defs.insert(*local, old);
                 } else {
@@ -1662,38 +1716,73 @@ impl<'p> CoiAnalyzer<'p> {
         state_fields: &[crate::Field],
         local_defs: &mut HashMap<LocalId, &'a Expr>,
         conds: &mut Vec<(&'a Expr, bool)>,
+        depth: usize,
     ) {
+        if e.ty != self.state_ty {
+            return;
+        }
+        if depth > 12 {
+            self.mark_all_ghost_live(state_fields);
+            return;
+        }
         match &e.kind {
-            ExprKind::Update { base, updates }
-                if base.ty == self.state_ty
-                    && matches!(base.kind, ExprKind::Local(l) if state_locals.contains(&l)) =>
-            {
-                let mut provably_changes_non_ghost = false;
-                let mut ghost_indices = Vec::new();
+            ExprKind::Local(l) if state_locals.contains(l) => {}
+            ExprKind::Local(l) => {
+                if let Some(&def) = local_defs.get(l) {
+                    self.mark_ghost_only_yield_expr(
+                        def,
+                        state_locals,
+                        state_fields,
+                        local_defs,
+                        conds,
+                        depth + 1,
+                    );
+                } else {
+                    self.mark_all_ghost_live(state_fields);
+                }
+            }
+            ExprKind::Update { base, updates } if base.ty == self.state_ty => {
+                // Apply updates in source order (last-write-wins per field, matching
+                // `compile.rs`), so a later write that restores a visible field clears any
+                // earlier `provably_differs` flag on that field.
+                let n = state_fields.len();
+                let mut field_provably_differs = vec![false; n];
+                let mut ghost_possibly_changed = vec![false; n];
                 for (path, val) in updates {
                     if let Some(PathStep::Field(f)) = path.first() {
                         let idx = *f as usize;
                         if state_fields[idx].is_ghost() {
-                            if !self.is_self_field_expr(val, idx, state_locals) {
-                                ghost_indices.push(idx);
+                            if path.len() == 1 && self.is_self_field_expr(val, idx, state_locals) {
+                                ghost_possibly_changed[idx] = false;
+                            } else {
+                                ghost_possibly_changed[idx] = true;
                             }
-                        } else if path.len() == 1
-                            && self.expr_provably_differs_from_field(
+                        } else if path.len() == 1 {
+                            field_provably_differs[idx] = self.expr_provably_differs_from_field(
                                 val,
                                 idx,
                                 state_locals,
                                 local_defs,
                                 conds,
                                 0,
-                            )
-                        {
-                            provably_changes_non_ghost = true;
+                            );
+                        } else {
+                            field_provably_differs[idx] = false;
                         }
                     }
                 }
+                let provably_changes_non_ghost = field_provably_differs.iter().any(|&b| b);
                 if !provably_changes_non_ghost {
-                    for idx in ghost_indices {
-                        self.mark_live(idx);
+                    let base_is_self =
+                        matches!(base.kind, ExprKind::Local(l) if state_locals.contains(&l));
+                    if base_is_self {
+                        for (idx, changed) in ghost_possibly_changed.into_iter().enumerate() {
+                            if changed {
+                                self.mark_live(idx);
+                            }
+                        }
+                    } else {
+                        self.mark_all_ghost_live(state_fields);
                     }
                 }
             }
@@ -1731,6 +1820,7 @@ impl<'p> CoiAnalyzer<'p> {
                     state_fields,
                     local_defs,
                     conds,
+                    depth + 1,
                 );
                 conds.pop();
                 conds.push((cond, false));
@@ -1740,18 +1830,46 @@ impl<'p> CoiAnalyzer<'p> {
                     state_fields,
                     local_defs,
                     conds,
+                    depth + 1,
                 );
                 conds.pop();
             }
             ExprKind::Let { local, value, body } => {
                 let prev = local_defs.insert(*local, value);
-                self.mark_ghost_only_yield_expr(
-                    body,
-                    state_locals,
-                    state_fields,
-                    local_defs,
-                    conds,
-                );
+                if value.ty == self.state_ty
+                    && matches!(value.kind, ExprKind::Local(l) if state_locals.contains(&l))
+                {
+                    let mut next_sl = state_locals.clone();
+                    next_sl.insert(*local);
+                    self.mark_ghost_only_yield_expr(
+                        body,
+                        &next_sl,
+                        state_fields,
+                        local_defs,
+                        conds,
+                        depth + 1,
+                    );
+                } else if state_locals.contains(local) {
+                    let mut next_sl = state_locals.clone();
+                    next_sl.remove(local);
+                    self.mark_ghost_only_yield_expr(
+                        body,
+                        &next_sl,
+                        state_fields,
+                        local_defs,
+                        conds,
+                        depth + 1,
+                    );
+                } else {
+                    self.mark_ghost_only_yield_expr(
+                        body,
+                        state_locals,
+                        state_fields,
+                        local_defs,
+                        conds,
+                        depth + 1,
+                    );
+                }
                 if let Some(old) = prev {
                     local_defs.insert(*local, old);
                 } else {
@@ -1766,10 +1884,13 @@ impl<'p> CoiAnalyzer<'p> {
                         state_fields,
                         local_defs,
                         conds,
+                        depth + 1,
                     );
                 }
             }
-            _ => {}
+            _ => {
+                self.mark_all_ghost_live(state_fields);
+            }
         }
     }
 
