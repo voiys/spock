@@ -7761,7 +7761,11 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             Domain::Type(ty) => self.type_cardinality(*ty).is_ok(),
             Domain::Set(set) => match &set.kind {
                 ExprKind::Builtin(Builtin::RangeSet | Builtin::RangeSetExcl, args) => {
-                    self.expr_is_infallible(&args[0]) && self.expr_is_infallible(&args[1])
+                    // `IterRange` avoids `heap.range` iff both bounds are `Word::small`;
+                    // otherwise it delegates to `heap.range`, which fails above `MAX_ELEMENTS`.
+                    self.known_range_fits(set)
+                        || (self.known_int(&args[0]).is_some_and(|n| Word::small(n).is_some())
+                            && self.known_int(&args[1]).is_some_and(|n| Word::small(n).is_some()))
                 }
                 ExprKind::Builtin(Builtin::Maps, args) => {
                     if let (Some(k), Some(v)) =

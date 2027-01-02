@@ -1043,4 +1043,115 @@ theorem slot_update_stale_next_counterexample :
     immutableResult 2 = 10 ∧ staleReadResult 2 = 20 ∧ immutableResult 2 ≠ staleReadResult 2 := by
   decide
 
+/-! ### Part 5: `IterRange` Infallibility & Nested Subset-Guard Hoist Soundness (T82) -/
+
+/-- Exact predicate for Spock's signed 55-bit inline integer (`Word::small`). -/
+def isSmallWord (smallMin smallMax n : Int) : Bool :=
+  decide (smallMin ≤ n ∧ n ≤ smallMax)
+
+/-- Exact element count of an inclusive or exclusive integer range `[lo, hi]` / `[lo, hi)`. -/
+def rangeCount (lo hi : Int) (inclusive : Bool) : Nat :=
+  let n : Int := hi - lo + (if inclusive then 1 else 0)
+  if n ≤ 0 then 0 else n.toNat
+
+/-- Exact model of `vm.rs::iter_range` / `native.rs::IterRange`:
+    if both endpoints are `Word::small`, streams via `Iter::range` without error;
+    otherwise delegates to `heap.range`, which errors when `rangeCount > maxElems`. -/
+def evalIterRange (smallMin smallMax : Int) (maxElems : Nat)
+    (lo hi : Int) (inclusive : Bool) : Except String Nat :=
+  if isSmallWord smallMin smallMax lo && isSmallWord smallMin smallMax hi then
+    .ok (rangeCount lo hi inclusive)
+  else if rangeCount lo hi inclusive ≤ maxElems then
+    .ok (rangeCount lo hi inclusive)
+  else
+    .error "range_too_large"
+
+/-- Exact compile-time infallibility criterion matching fixed `compile.rs::domain_is_infallible`
+    for `RangeSet | RangeSetExcl`. -/
+def rangeDomainInfallible (smallMin smallMax : Int) (maxElems : Nat)
+    (lo hi : Int) (inclusive : Bool) : Prop :=
+  rangeCount lo hi inclusive ≤ maxElems ∨
+    (isSmallWord smallMin smallMax lo = true ∧ isSmallWord smallMin smallMax hi = true)
+
+/-- **Exact `IterRange` Infallibility Characterization (`evalIterRange_infallible_iff`, T82):**
+    `evalIterRange` succeeds iff either the range length fits within `maxElems` or both
+    endpoints are `Word::small`. -/
+theorem evalIterRange_infallible_iff (smallMin smallMax : Int) (maxElems : Nat)
+    (lo hi : Int) (inclusive : Bool) :
+    evalIterRange smallMin smallMax maxElems lo hi inclusive =
+        .ok (rangeCount lo hi inclusive) ↔
+      rangeDomainInfallible smallMin smallMax maxElems lo hi inclusive := by
+  unfold evalIterRange rangeDomainInfallible
+  by_cases hsm : isSmallWord smallMin smallMax lo = true ∧ isSmallWord smallMin smallMax hi = true
+  · simp [hsm]
+  · have hband : (isSmallWord smallMin smallMax lo && isSmallWord smallMin smallMax hi) = false := by
+      cases h1 : isSmallWord smallMin smallMax lo <;> cases h2 : isSmallWord smallMin smallMax hi
+      · rfl
+      · rfl
+      · rfl
+      · exact absurd ⟨h1, h2⟩ hsm
+    simp only [hband, Bool.false_eq_true, ↓reduceIte, hsm, or_false]
+    by_cases hfit : rangeCount lo hi inclusive ≤ maxElems
+    · simp [hfit]
+    · simp [hfit]
+
+/-- Unhoisted nested loop: for each outer `s ∈ outer`, evaluates the inner range domain
+    `innerDom` first and only then filters by `outerGuard s`. -/
+def evalNestedLoop {α : Type} (outer : List α) (innerDom : Except String Nat)
+    (outerGuard : α → Bool) : Except String (List (α × Nat)) :=
+  match outer with
+  | [] => .ok []
+  | s :: rest =>
+    match innerDom with
+    | .error e => .error e
+    | .ok n =>
+      match evalNestedLoop rest (.ok n) outerGuard with
+      | .error e => .error e
+      | .ok tail =>
+        let here := if outerGuard s then (List.range n).map (fun i => (s, i)) else []
+        .ok (here ++ tail)
+
+/-- Hoisted nested loop (`extract_subset_guards_step`): filters `outer` by `outerGuard`
+    before evaluating `innerDom`. -/
+def evalHoistedLoop {α : Type} (outer : List α) (innerDom : Except String Nat)
+    (outerGuard : α → Bool) : Except String (List (α × Nat)) :=
+  evalNestedLoop (outer.filter outerGuard) innerDom (fun _ => true)
+
+private theorem evalNestedLoop_ok {α : Type} (outer : List α) (n : Nat) (outerGuard : α → Bool) :
+    evalNestedLoop outer (.ok n) outerGuard =
+      .ok ((outer.filter outerGuard).flatMap (fun s => (List.range n).map (fun i => (s, i)))) := by
+  induction outer with
+  | nil => rfl
+  | cons s rest ih =>
+    simp only [evalNestedLoop, ih, List.filter_cons]
+    cases outerGuard s <;> simp [List.flatMap_cons]
+
+/-- **Soundness of Nested Subset-Guard Hoist (`nested_subset_guard_hoist_exact`, T82):**
+    Whenever `rangeDomainInfallible` holds for the inner range domain, hoisting an infallible
+    outer subset guard across the inner `Step::OneOf` produces the exact same result as
+    unhoisted nested evaluation. -/
+theorem nested_subset_guard_hoist_exact {α : Type}
+    (smallMin smallMax : Int) (maxElems : Nat) (lo hi : Int) (inclusive : Bool)
+    (hinf : rangeDomainInfallible smallMin smallMax maxElems lo hi inclusive)
+    (outer : List α) (outerGuard : α → Bool) :
+    let innerDom := evalIterRange smallMin smallMax maxElems lo hi inclusive
+    evalHoistedLoop outer innerDom outerGuard = evalNestedLoop outer innerDom outerGuard := by
+  have hok := (evalIterRange_infallible_iff smallMin smallMax maxElems lo hi inclusive).mpr hinf
+  dsimp only
+  rw [hok]
+  unfold evalHoistedLoop
+  rw [evalNestedLoop_ok, evalNestedLoop_ok]
+  simp
+
+/-- **Sharpness Witness for `domain_is_infallible` (`nested_big_range_hoist_counterexample`, T82):**
+    With `smallMin = -10`, `smallMax = 9`, `maxElems = 4`, an outer set `outer = [1, 2]` with
+    unsatisfiable guard `fun _ => false`, and an inner range `10..=15` (`lo = 10` is not small,
+    count `6 > 4`), unhoisted evaluation raises `.error "range_too_large"`, whereas unsoundly
+    hoisting the guard across the inner range silently returns `.ok []`. -/
+theorem nested_big_range_hoist_counterexample :
+    let innerDom := evalIterRange (-10) 9 4 10 15 true
+    evalNestedLoop [1, 2] innerDom (fun _ => false) = .error "range_too_large" ∧
+    evalHoistedLoop [1, 2] innerDom (fun _ => false) = .ok [] := by
+  refine ⟨rfl, rfl⟩
+
 end TypedTLA

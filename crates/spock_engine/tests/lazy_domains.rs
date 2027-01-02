@@ -541,3 +541,77 @@ fn error_order_and_limits_preserved_for_narrowed_subsets_and_maps() {
         None,
     );
 }
+
+#[test]
+fn nested_subset_guard_hoist_preserves_range_domain_build_limit_errors() {
+    // Regression for T82: hoisting an outer subset guard (`s.len() == 3`) across an inner
+    // `Step::OneOf` over a range (`lo..=hi` or `lo..hi`) is only sound when `IterRange` cannot
+    // fail (either both bounds are statically known `Word::small`, or the constant range fits
+    // within `MAX_ELEMENTS`). Non-small bounds delegate to `heap.range` and error past 2^24.
+    let check_case = |hi_init: &str, range_expr: &str, expected_err: Option<&str>| {
+        let source = format!(
+            "struct State {{ done: Bool, hi: Int, s: Set<Int> }}
+            impl State {{
+                action init() -> State {{
+                    State {{ done: false, hi: {hi_init}, s: {{}} }}
+                }}
+                action next(self) -> State {{
+                    require !self.done;
+                    any s in {{1, 2}}.subsets(), _i in {range_expr} {{
+                        require s.len() == 3;
+                        Self {{ ..self, done: true, s: s }}
+                    }}
+                }}
+            }}
+            model m {{ init = State::init; next = State::next; deadlock = false; }}"
+        );
+        let program = load(&source, "m");
+        for backend in [Backend::MachineCode, Backend::Vm] {
+            let report = check_on(
+                &program,
+                &Options { workers: 1, progress: false, ..Options::default() },
+                backend,
+            );
+            match expected_err {
+                Some(substr) => match &report.outcome {
+                    Outcome::Error { message, .. } => assert!(
+                        message.contains(substr),
+                        "{backend:?} ({range_expr}): expected `{substr}`, got `{message}`"
+                    ),
+                    other => {
+                        panic!("{backend:?} ({range_expr}): expected error `{substr}`, got {other:?}")
+                    }
+                },
+                None => assert_eq!(
+                    report.outcome,
+                    Outcome::Ok,
+                    "{backend:?} ({range_expr}): expected Ok, got {:?}",
+                    report.outcome
+                ),
+            }
+        }
+    };
+
+    // 2^55 = 36028797018963968 is outside `Word::small` (signed 55-bit: [-2^55, 2^55 - 1]).
+    // 1. Non-small constant `lo` with dynamic `hi` exceeding MAX_ELEMENTS (exact T82 repro).
+    check_case(
+        "36028797018963968 + 16777216",
+        "36028797018963968..=self.hi",
+        Some("more elements than spock builds"),
+    );
+    // 2. Small constant `lo` with dynamic non-small `hi` (inclusive & exclusive).
+    check_case("36028797018963968", "0..=self.hi", Some("more elements than spock builds"));
+    check_case("36028797018963968", "0..self.hi", Some("more elements than spock builds"));
+    // 3. Negative non-small constant `lo` (`-2^55 - 1`) with small `hi = 0`.
+    check_case("0", "(-36028797018963968 - 1)..=0", Some("more elements than spock builds"));
+    // 4. Constant oversized non-small range.
+    check_case(
+        "0",
+        "36028797018963968..=(36028797018963968 + 16777216)",
+        Some("more elements than spock builds"),
+    );
+    // 5. Positive control: both bounds are constant `Word::small` (hoists cleanly in O(1) even past 2^24!).
+    check_case("0", "0..=20000000", None);
+    // 6. Positive control: constant non-small range within MAX_ELEMENTS (`known_range_fits`).
+    check_case("0", "36028797018963968..=36028797018963970", None);
+}
