@@ -242,7 +242,10 @@ fn lower_prepared(
         carrier_fields: HashMap::new(),
         action_self_mode: HashMap::new(),
         fn_self_mode: HashMap::new(),
+        fn_param_opaque: HashMap::new(),
         fn_ret_opaque: HashMap::new(),
+        action_param_opaque: HashMap::new(),
+        action_ret_opaque: HashMap::new(),
         spec_fns: HashSet::new(),
         trait_actions: HashSet::new(),
         trait_ctor_actions: HashMap::new(),
@@ -803,8 +806,14 @@ struct Lowerer<'a> {
     action_self_mode: HashMap<ActionId, ast::SelfMode>,
     /// Receiver move/borrow mode for trait functions (non-trait fns default to Borrow).
     fn_self_mode: HashMap<FnId, ast::SelfMode>,
-    /// Return opacity of trait functions returning `Self` or `(Self, T)`.
+    /// Parameter opacity of lowered functions (for validating call arguments).
+    fn_param_opaque: HashMap<FnId, Vec<Opaque>>,
+    /// Return opacity of functions returning `Self`, `any Trait`, or a tuple containing one.
     fn_ret_opaque: HashMap<FnId, Opaque>,
+    /// Parameter opacity of lowered actions (for validating call arguments).
+    action_param_opaque: HashMap<ActionId, Vec<Opaque>>,
+    /// Return opacity of non-trait actions returning `any Trait` or a tuple containing one.
+    action_ret_opaque: HashMap<ActionId, Opaque>,
     /// Functions marked `spec fn` (or calling one), forbidden in actions.
     spec_fns: HashSet<FnId>,
     /// Actions implementing trait methods (hidden from `enabled(..)` inside actions).
@@ -1526,22 +1535,18 @@ impl<'a> Lowerer<'a> {
                     };
                     let fields = self.fields(&s.fields, Some(FieldOwner::Struct(id)))?;
                     for (idx, decl) in s.fields.iter().enumerate() {
-                        if let TypeExprKind::AnyTrait(path, targs) = &decl.ty.kind {
-                            let trait_key = if targs.is_empty() {
-                                self.qualify(path)
-                            } else {
-                                let (k, _) =
-                                    self.instantiate_generic_trait(path, targs, decl.ty.span)?;
-                                k
-                            };
-                            self.field_opaque.insert((id, idx as u32), trait_key.clone());
-                            self.carrier_fields.entry(id).or_default().push((
-                                idx as u32,
-                                decl.name.text.clone(),
-                                trait_key,
-                            ));
-                        } else {
-                            self.forbid_any_trait_nested(&decl.ty, "a composite type")?;
+                        match self.type_expr_opaque(&decl.ty, None) {
+                            Opaque::Trait(trait_key) => {
+                                self.field_opaque.insert((id, idx as u32), trait_key.clone());
+                                self.carrier_fields.entry(id).or_default().push((
+                                    idx as u32,
+                                    decl.name.text.clone(),
+                                    trait_key,
+                                ));
+                            }
+                            _ => {
+                                self.forbid_any_trait_nested(&decl.ty, "a composite type")?;
+                            }
                         }
                     }
                     self.program.types[id.index()].kind = TypeDefKind::Struct(fields);
@@ -1812,6 +1817,10 @@ impl<'a> Lowerer<'a> {
                 Ok(self.intern(Type::Range { lo, hi }))
             }
             TypeExprKind::Fn { params, ret } => {
+                for p in params {
+                    self.forbid_any_trait_nested(p, "a function type")?;
+                }
+                self.forbid_any_trait_nested(ret, "a function type")?;
                 let params = params.iter().map(|p| self.ty(p)).collect::<R<Vec<_>>>()?;
                 let ret = self.ty(ret)?;
                 Ok(self.intern_fn_type(params, ret, t.span))
@@ -2329,7 +2338,10 @@ impl<'a> Lowerer<'a> {
     /// names; migration turns that set into a variant (`Local`, `AgentNetwork`).
     fn index_record_by_label(&mut self, b: &mut Body, base: ir::Expr, index: &Expr) -> R<ir::Expr> {
         let at = base.span.into_syntax();
-        let Some((_, fields)) = self.struct_fields(base.ty) else {
+        if let Opaque::Trait(tr) = self.expr_opaque(b, &base) {
+            return err(at, format!("`any {tr}` is opaque; its fields cannot be read directly"));
+        }
+        let Some((struct_id, fields)) = self.struct_fields(base.ty) else {
             return err(at, format!("a {} can't be indexed", self.show(base.ty)));
         };
         let index_expr = self.expr(b, index, None)?;
@@ -2347,6 +2359,12 @@ impl<'a> Lowerer<'a> {
             else {
                 return err(at, format!("a {} can't be indexed", self.show(base.ty)));
             };
+            if let Some(tr) = self.field_opaque.get(&(struct_id, fi as u32)) {
+                return err(
+                    at,
+                    format!("`any {tr}` cannot be indexed dynamically by label"),
+                );
+            }
             let fty = fields[fi].ty;
             result = match result {
                 None => Some(fty),
@@ -2545,7 +2563,10 @@ impl<'a> Lowerer<'a> {
         }
         self.const_stack.push(name.to_owned());
         let def = self.const_items[name];
-        let ty = self.in_unit(def.unit, |this| this.stored_ty(&def.item.ty, Site::Const(id)));
+        let ty = self.in_unit(def.unit, |this| {
+            this.forbid_any_trait_nested(&def.item.ty, "a constant")?;
+            this.stored_ty(&def.item.ty, Site::Const(id))
+        });
         self.const_stack.pop();
         let ty = ty?;
         self.consts.insert(name.to_owned(), (id, ty));
@@ -2740,6 +2761,13 @@ impl<'a> Lowerer<'a> {
             })();
             self.self_ty = prev_self;
             let (params, ret) = sig_res?;
+            let mut param_opaque = Vec::with_capacity(params.len());
+            if f.self_param.is_some() {
+                param_opaque.push(Opaque::None);
+            }
+            for p in &f.params {
+                param_opaque.push(self.type_expr_opaque(&p.ty, None));
+            }
             let callable = match f.kind {
                 FnKind::Fn => {
                     let id = FnId(self.program.fns.len() as u32);
@@ -2759,15 +2787,18 @@ impl<'a> Lowerer<'a> {
                     if f.is_spec {
                         self.spec_fns.insert(id);
                     }
-                    if let Some(tr) = trait_path {
-                        if let Some(sp) = f.self_param {
-                            self.fn_self_mode.insert(id, sp.mode);
-                        }
-                        let tr_key = self.qualify(tr);
-                        let ret_op = self.type_expr_opaque(&f.ret, Some(&tr_key));
-                        if ret_op.is_opaque() {
-                            self.fn_ret_opaque.insert(id, ret_op);
-                        }
+                    if param_opaque.iter().any(Opaque::is_opaque) {
+                        self.fn_param_opaque.insert(id, param_opaque);
+                    }
+                    let self_op = trait_path.map(|tr| self.qualify(tr));
+                    if trait_path.is_some()
+                        && let Some(sp) = f.self_param
+                    {
+                        self.fn_self_mode.insert(id, sp.mode);
+                    }
+                    let ret_op = self.type_expr_opaque(&f.ret, self_op.as_deref());
+                    if ret_op.is_opaque() {
+                        self.fn_ret_opaque.insert(id, ret_op);
                     }
                     Callable::Fn { id, params, ret }
                 }
@@ -2783,8 +2814,16 @@ impl<'a> Lowerer<'a> {
                     if let Some(sp) = f.self_param {
                         self.action_self_mode.insert(id, sp.mode);
                     }
+                    if param_opaque.iter().any(Opaque::is_opaque) {
+                        self.action_param_opaque.insert(id, param_opaque);
+                    }
                     if trait_path.is_some() {
                         self.trait_actions.insert(id);
+                    } else {
+                        let ret_op = self.type_expr_opaque(&f.ret, None);
+                        if ret_op.is_opaque() {
+                            self.action_ret_opaque.insert(id, ret_op);
+                        }
                     }
                     Callable::Action { id, params, ret }
                 }
@@ -2819,11 +2858,18 @@ impl<'a> Lowerer<'a> {
     ) -> R<()> {
         let key = self.callable_key(owner, trait_path, f);
         let owner_ty = owner.map(|name| self.named_type(name)).transpose()?;
-        self.define_body(&key, owner_ty, f)
+        let impl_trait = trait_path.map(|tr| self.qualify(tr));
+        self.define_body(&key, owner_ty, impl_trait.as_deref(), f)
     }
 
     /// Normal and monomorphized callables share the same contract boundaries.
-    fn define_body(&mut self, key: &str, owner_ty: Option<Ty>, f: &'a FnItem) -> R<()> {
+    fn define_body(
+        &mut self,
+        key: &str,
+        owner_ty: Option<Ty>,
+        impl_trait: Option<&str>,
+        f: &'a FnItem,
+    ) -> R<()> {
         let callable = self.callables[key].clone();
         let (params, kind) = match &callable {
             Callable::Fn { params, .. } => (params.clone(), Ctx::Fn),
@@ -2859,6 +2905,7 @@ impl<'a> Lowerer<'a> {
                 } else {
                     self.block(&mut body, &f.body, Some(ret))?
                 };
+                self.check_return_opacity(&body, &value, &f.ret, impl_trait, "function")?;
                 let checks =
                     self.contracts(&mut body, &f.contracts, ir::ContractOwner::Function(id), ret)?;
                 let function = &mut self.program.fns[id.index()];
@@ -2868,6 +2915,7 @@ impl<'a> Lowerer<'a> {
             }
             Callable::Action { id, ret, .. } => {
                 let step = self.step_block(&mut body, &f.body, ret)?;
+                self.check_step_return_opacity(&body, &step, &f.ret, impl_trait)?;
                 if let Some(span) = body.trait_ctor_span {
                     self.trait_ctor_actions.insert(id, span);
                 }
@@ -3010,7 +3058,7 @@ impl<'a> Lowerer<'a> {
                         }
                         let (id, params, ret) =
                             self.instantiate_generic_fn(&key, &arg_tys, span)?;
-                        return Ok(self.lower_fn_ref_expr(id, params, ret, span));
+                        return self.lower_fn_ref_expr(id, params, ret, span);
                     }
                     return err(
                         span,
@@ -3078,6 +3126,9 @@ impl<'a> Lowerer<'a> {
                     };
                 }
                 let (items, elem) = self.same_type(b, items, elem)?;
+                for item in &items {
+                    self.forbid_opaque_expr(b, item, "`Set`")?;
+                }
                 let ty = self.intern(Type::Set(elem));
                 Ok(self.mk(K::Set(items), ty, span))
             }
@@ -3099,6 +3150,9 @@ impl<'a> Lowerer<'a> {
                     return Ok(self.mk(K::Seq(Vec::new()), w, span));
                 }
                 let (items, elem) = self.same_type(b, items, elem)?;
+                for item in &items {
+                    self.forbid_opaque_expr(b, item, "`Seq`")?;
+                }
                 let ty = self.intern(Type::Seq(elem));
                 Ok(self.mk(K::Seq(items), ty, span))
             }
@@ -3112,6 +3166,8 @@ impl<'a> Lowerer<'a> {
                 for (k, v) in pairs {
                     let k = self.expr(b, k, kt)?;
                     let v = self.expr(b, v, vt)?;
+                    self.forbid_opaque_expr(b, &k, "`Map`")?;
+                    self.forbid_opaque_expr(b, &v, "`Map`")?;
                     kt = kt.or_else(|| Some(self.sibling_ty(k.ty)));
                     vt = vt.or_else(|| Some(self.sibling_ty(v.ty)));
                     lowered.push((k, v));
@@ -3150,6 +3206,7 @@ impl<'a> Lowerer<'a> {
                         _ => None,
                     });
                     let value = with_lets(parts, self.expr(b, value, elem)?);
+                    self.forbid_opaque_expr(b, &value, "`Set`")?;
                     let ty = self.intern(Type::Set(value.ty));
                     Ok(self.mk(K::SetOf { binders, filter, value: Box::new(value) }, ty, span))
                 })();
@@ -3208,6 +3265,7 @@ impl<'a> Lowerer<'a> {
                 match self.program.ty(base.ty).clone() {
                     Type::Map(k, v) => {
                         let index = self.expr(b, index, Some(k))?;
+                        self.forbid_opaque_expr(b, &index, "a map index")?;
                         Ok(self.mk(K::Index(Box::new(base), Box::new(index)), v, span))
                     }
                     Type::Seq(t) => {
@@ -3299,6 +3357,7 @@ impl<'a> Lowerer<'a> {
             ExprKind::If { .. } => self.if_expr(b, e, want),
             ExprKind::Match { scrutinee, arms } => {
                 let scrutinee = self.expr(b, scrutinee, None)?;
+                let scr_opaque = self.expr_opaque(b, &scrutinee);
                 let mut lowered: Vec<(usize, ir::Pattern, Option<ir::Expr>, ir::Expr)> = Vec::new();
                 let mut ty = want;
                 let mut first = None;
@@ -3318,6 +3377,13 @@ impl<'a> Lowerer<'a> {
                     b.enter();
                     let result = (|| {
                         let pattern = self.pattern(b, &arm.pattern, scrutinee.ty, &mut None)?;
+                        self.propagate_pattern_opaque(
+                            b,
+                            &pattern,
+                            scrutinee.ty,
+                            &scr_opaque,
+                            arm.pattern.span,
+                        )?;
                         let guard = match &arm.guard {
                             Some(g) => Some(self.expr(b, g, Some(bool_ty))?),
                             None => None,
@@ -3401,6 +3467,18 @@ impl<'a> Lowerer<'a> {
                         }
                     }
                 }
+                let arm_opaque = coalesced
+                    .first()
+                    .map(|(_, _, body)| self.expr_opaque(b, body))
+                    .unwrap_or(Opaque::None);
+                for (_, _, body) in coalesced.iter().skip(1) {
+                    if self.expr_opaque(b, body) != arm_opaque {
+                        return err(
+                            body.span.into_syntax(),
+                            "match arms disagree on `any Trait` opacity; every arm must return the same opaque trait type",
+                        );
+                    }
+                }
                 let has_guards = coalesced.iter().any(|(_, g, _)| g.is_some());
                 if !has_guards {
                     let arms: Vec<(ir::Pattern, ir::Expr)> =
@@ -3410,6 +3488,12 @@ impl<'a> Lowerer<'a> {
                         ty,
                         span,
                     ));
+                }
+                if arm_opaque.is_opaque() {
+                    return err(
+                        span,
+                        "guarded `match` arms cannot return opaque `any Trait` values",
+                    );
                 }
                 // Linear O(N) lowering for guarded matches using `Option<ty>` so no arm body or
                 // local binding is ever duplicated.
@@ -3659,9 +3743,7 @@ impl<'a> Lowerer<'a> {
         let qkey = self.qualify(path);
         if let Some(callable) = self.callables.get(&qkey).cloned() {
             return match callable {
-                Callable::Fn { id, params, ret } => {
-                    Ok(self.lower_fn_ref_expr(id, params, ret, span))
-                }
+                Callable::Fn { id, params, ret } => self.lower_fn_ref_expr(id, params, ret, span),
                 Callable::Action { .. } | Callable::Formula { .. } => {
                     err(span, format!("{text} is a function; call it: `{text}(..)`"))
                 }
@@ -3911,7 +3993,7 @@ impl<'a> Lowerer<'a> {
                             ),
                         );
                     }
-                } else if let Opaque::Trait(tr) = self.expr_opaque(b, &val) {
+                } else if let Some(tr) = self.expr_opaque(b, &val).first_trait() {
                     return err(
                         value.as_ref().map_or(field.span, |v| v.span),
                         format!(
@@ -3926,6 +4008,12 @@ impl<'a> Lowerer<'a> {
             }
             if let Some(base) = base {
                 let base = self.expr(b, base, Some(ty))?;
+                if let Opaque::Trait(tr) = self.expr_opaque(b, &base) {
+                    return err(
+                        base.span.into_syntax(),
+                        format!("`any {tr}` is opaque; its fields cannot be updated directly"),
+                    );
+                }
                 let updates = order
                     .into_iter()
                     .map(|i| {
@@ -3964,7 +4052,9 @@ impl<'a> Lowerer<'a> {
             let Some(i) = ctor.fields.iter().position(|d| d.name == field.text) else {
                 return err(field.span, format!("{} has no field {}", ctor.name, field.text));
             };
-            given[i] = Some(value_of(self, b, field, value, ctor.fields[i].ty)?);
+            let val = value_of(self, b, field, value, ctor.fields[i].ty)?;
+            self.forbid_opaque_expr(b, &val, "a variant payload")?;
+            given[i] = Some(val);
         }
         if let Some(i) = given.iter().position(Option::is_none) {
             return err(span, format!("{} needs field {}", ctor.name, ctor.fields[i].name));
@@ -4037,6 +4127,9 @@ impl<'a> Lowerer<'a> {
                 };
                 let params: Vec<Ty> = ctors[index].fields.iter().map(|f| f.ty).collect();
                 let lowered = self.call_args(b, args, &params, &ctors[index].name, span)?;
+                for item in &lowered {
+                    self.forbid_opaque_expr(b, item, "a variant payload")?;
+                }
                 return Ok(self.mk(K::Ctor(id, index as u32, lowered), ty, span));
             }
             if self.generic_traits.contains_key(&base_key) {
@@ -4080,6 +4173,8 @@ impl<'a> Lowerer<'a> {
                         b.trait_ctor_span = Some(self.sp(span));
                     }
                     let lowered = self.call_args(b, args, &params, &label, span)?;
+                    let spans: Vec<Span> = args.iter().map(|a| a.value.span).collect();
+                    self.check_call_arg_opacity(b, &lowered, &spans, &sig.param_opaque, &label)?;
                     return Ok(self.mk(K::Call(id, lowered), ret, span));
                 }
                 return Ok(self.mk(K::Bool(false), sig.ret, span));
@@ -4099,6 +4194,9 @@ impl<'a> Lowerer<'a> {
                 return match callable {
                     Some(Callable::Fn { id, params, ret }) => {
                         let lowered = self.call_args(b, args, &params, &label, span)?;
+                        let spans: Vec<Span> = args.iter().map(|a| a.value.span).collect();
+                        let exp = self.fn_param_opaque.get(&id).cloned().unwrap_or_default();
+                        self.check_call_arg_opacity(b, &lowered, &spans, &exp, &label)?;
                         Ok(self.mk(K::Call(id, lowered), ret, span))
                     }
                     Some(Callable::Action { .. }) => {
@@ -4353,6 +4451,7 @@ impl<'a> Lowerer<'a> {
             self.positional(args)?;
             let [arg] = args else { return err(span, "Some takes one value") };
             let value = self.expr(b, &arg.value, None)?;
+            self.forbid_opaque_expr(b, &value, "`Option`")?;
             let ty = self.option(value.ty);
             let Type::Def(id) = *self.program.ty(ty) else { unreachable!("an option is a def") };
             return Ok(self.mk(K::Ctor(id, 1, vec![value]), ty, span));
@@ -4395,8 +4494,10 @@ impl<'a> Lowerer<'a> {
                         if b.trait_ctor_span.is_none() && sig.ret_opaque.is_opaque() {
                             b.trait_ctor_span = Some(self.sp(span));
                         }
-                        let args = self.call_args(b, args, &params, &text, span)?;
-                        return Ok(self.mk(K::Call(id, args), ret, span));
+                        let lowered = self.call_args(b, args, &params, &text, span)?;
+                        let spans: Vec<Span> = args.iter().map(|a| a.value.span).collect();
+                        self.check_call_arg_opacity(b, &lowered, &spans, &sig.param_opaque, &text)?;
+                        return Ok(self.mk(K::Call(id, lowered), ret, span));
                     }
                 }
             }
@@ -4409,8 +4510,11 @@ impl<'a> Lowerer<'a> {
             let ty = self.intern(Type::Def(id));
             let ctor = self.variant_ctors(ty).expect("a variant").1[index as usize].clone();
             let params: Vec<Ty> = ctor.fields.iter().map(|f| f.ty).collect();
-            let args = self.call_args(b, args, &params, &ctor.name, span)?;
-            return Ok(self.mk(K::Ctor(id, index, args), ty, span));
+            let lowered = self.call_args(b, args, &params, &ctor.name, span)?;
+            for item in &lowered {
+                self.forbid_opaque_expr(b, item, "a variant payload")?;
+            }
+            return Ok(self.mk(K::Ctor(id, index, lowered), ty, span));
         }
         let callable = match self.callables.get(&key).cloned() {
             Some(c) => Some(c),
@@ -4427,8 +4531,11 @@ impl<'a> Lowerer<'a> {
         };
         match callable {
             Some(Callable::Fn { id, params, ret }) => {
-                let args = self.call_args(b, args, &params, &text, span)?;
-                Ok(self.mk(K::Call(id, args), ret, span))
+                let lowered = self.call_args(b, args, &params, &text, span)?;
+                let spans: Vec<Span> = args.iter().map(|a| a.value.span).collect();
+                let exp = self.fn_param_opaque.get(&id).cloned().unwrap_or_default();
+                self.check_call_arg_opacity(b, &lowered, &spans, &exp, &text)?;
+                Ok(self.mk(K::Call(id, lowered), ret, span))
             }
             Some(Callable::Action { .. }) => {
                 err(span, format!("{text} is an action: it takes a step, in an action"))
@@ -4463,6 +4570,7 @@ impl<'a> Lowerer<'a> {
         {
             self.positional(args)?;
             let item = self.expr(b, &arg.value, None)?;
+            self.forbid_opaque_expr(b, &item, "`Seq`")?;
             let ty = self.intern(Type::Seq(item.ty));
             let recv = self.expr(b, receiver, Some(ty))?;
             return Ok(self.mk(K::Builtin(B::Push, vec![recv, item]), ty, span));
@@ -4509,12 +4617,19 @@ impl<'a> Lowerer<'a> {
             if let Some(Callable::Fn { id, params, ret }) =
                 self.callables.get(&sig.impl_key).cloned()
             {
+                let rest_args = self.call_args(b, args, &params[1..], name, span)?;
+                let spans: Vec<Span> = args.iter().map(|a| a.value.span).collect();
+                let exp = sig.param_opaque.get(1..).unwrap_or(&[]);
+                self.check_call_arg_opacity(b, &rest_args, &spans, exp, name)?;
                 let mut lowered = vec![recv];
-                lowered.extend(self.call_args(b, args, &params[1..], name, span)?);
+                lowered.extend(rest_args);
                 return Ok(self.mk(K::Call(id, lowered), ret, span));
             }
             // Authoring without an impl: typecheck args against trait signature.
-            let _ = self.call_args(b, args, &sig.params[1..], name, span)?;
+            let rest_args = self.call_args(b, args, &sig.params[1..], name, span)?;
+            let spans: Vec<Span> = args.iter().map(|a| a.value.span).collect();
+            let exp = sig.param_opaque.get(1..).unwrap_or(&[]);
+            self.check_call_arg_opacity(b, &rest_args, &spans, exp, name)?;
             return Ok(self.mk(K::Bool(false), sig.ret, span));
         }
         if let Type::Def(id) = *self.program.ty(recv.ty) {
@@ -4529,8 +4644,17 @@ impl<'a> Lowerer<'a> {
                 Some(Callable::Fn { id, params, ret })
                     if !params.is_empty() && params[0] == recv.ty =>
                 {
+                    let rest_args = self.call_args(b, args, &params[1..], &key, span)?;
+                    let spans: Vec<Span> = args.iter().map(|a| a.value.span).collect();
+                    let exp = self
+                        .fn_param_opaque
+                        .get(&id)
+                        .and_then(|v| v.get(1..))
+                        .unwrap_or(&[])
+                        .to_vec();
+                    self.check_call_arg_opacity(b, &rest_args, &spans, &exp, &key)?;
                     let mut lowered = vec![recv];
-                    lowered.extend(self.call_args(b, args, &params[1..], &key, span)?);
+                    lowered.extend(rest_args);
                     return Ok(self.mk(K::Call(id, lowered), ret, span));
                 }
                 Some(Callable::Action { .. }) => {
@@ -4757,15 +4881,29 @@ impl<'a> Lowerer<'a> {
             }
             (Type::Map(k, _), "contains_key") => {
                 let probe = self.probe_ty(k);
-                builtin(self, b, B::HasKey, &[probe], bool_ty, recv)
+                let rest = self.call_args(b, args, &[probe], name, span)?;
+                self.forbid_opaque_expr(b, &rest[0], "`Map`")?;
+                let mut lowered = vec![recv];
+                lowered.extend(rest);
+                Ok(self.mk(K::Builtin(B::HasKey, lowered), bool_ty, span))
             }
             (Type::Map(k, _), "remove") => {
                 let probe = self.probe_ty(k);
-                builtin(self, b, B::Remove, &[probe], recv_ty, recv)
+                let rest = self.call_args(b, args, &[probe], name, span)?;
+                self.forbid_opaque_expr(b, &rest[0], "`Map`")?;
+                let mut lowered = vec![recv];
+                lowered.extend(rest);
+                Ok(self.mk(K::Builtin(B::Remove, lowered), recv_ty, span))
             }
             (Type::Map(k, v), "update") => self.update_method(b, recv, args, &[k, v], span),
             (Type::Seq(t), "update") => self.update_method(b, recv, args, &[int, t], span),
-            (Type::Seq(t), "push") => builtin(self, b, B::Push, &[t], recv_ty, recv),
+            (Type::Seq(t), "push") => {
+                let rest = self.call_args(b, args, &[t], name, span)?;
+                self.forbid_opaque_expr(b, &rest[0], "`Seq`")?;
+                let mut lowered = vec![recv];
+                lowered.extend(rest);
+                Ok(self.mk(K::Builtin(B::Push, lowered), recv_ty, span))
+            }
             (Type::Seq(t), "head") => builtin(self, b, B::Head, &[], t, recv),
             (Type::Seq(_), "tail") => builtin(self, b, B::Tail, &[], recv_ty, recv),
             (Type::Seq(_), "slice") => builtin(self, b, B::Slice, &[int, int], recv_ty, recv),
@@ -4809,6 +4947,12 @@ impl<'a> Lowerer<'a> {
         let (Some(key), Some(value)) = (lowered.next(), lowered.next()) else {
             unreachable!("call_args checks the arguments' count")
         };
+        let container = match self.program.ty(recv.ty) {
+            Type::Map(..) => "`Map`",
+            _ => "`Seq`",
+        };
+        self.forbid_opaque_expr(b, &key, container)?;
+        self.forbid_opaque_expr(b, &value, container)?;
         let ty = recv.ty;
         Ok(self.update(recv, vec![(vec![ir::PathStep::Index(key)], value)], ty, span))
     }
@@ -4974,6 +5118,18 @@ impl<'a> Lowerer<'a> {
             }
             acc = self.coerce_expr(b, acc, joined);
         }
+        let branch_opaque = lowered_then[0]
+            .as_ref()
+            .map(|e| self.expr_opaque(b, e))
+            .unwrap_or(Opaque::None);
+        for branch in lowered_then.iter().flatten().skip(1).chain(std::iter::once(&acc)) {
+            if self.expr_opaque(b, branch) != branch_opaque {
+                return err(
+                    branch.span.into_syntax(),
+                    "`if` branches disagree on `any Trait` opacity; every branch must return the same opaque trait type",
+                );
+            }
+        }
         let mut out_ty = lowered_then[0].as_ref().expect("branch").ty;
         let int = self.int_ty();
         for branch in lowered_then.iter().flatten().chain(std::iter::once(&acc)) {
@@ -5046,6 +5202,12 @@ impl<'a> Lowerer<'a> {
                     let probe = self.probe_ty(elem);
                     (self.expr(b, lhs, Some(probe))?, r)
                 };
+                if self.expr_opaque(b, &l).is_opaque() || self.expr_opaque(b, &r).is_opaque() {
+                    return err(
+                        span,
+                        "opaque `any Trait` values cannot be compared or combined with operators",
+                    );
+                }
                 Ok(mk(self, O::In, l, r, bool_ty))
             }
             _ => {
@@ -5523,6 +5685,12 @@ impl<'a> Lowerer<'a> {
                 Ok(out)
             }
             PatternKind::Named { path, fields, rest } => {
+                if let Opaque::Trait(tr) = &opaque {
+                    return err(
+                        pattern.span,
+                        format!("`any {tr}` is opaque; it cannot be destructured"),
+                    );
+                }
                 let Type::Def(struct_id) = *self.program.ty(value.ty) else {
                     return err(
                         pattern.span,
@@ -5593,7 +5761,12 @@ impl<'a> Lowerer<'a> {
                             }
                         }
                     };
-                    out.extend(self.let_pattern_opaque(b, &sub_pat, part, Opaque::None, span)?);
+                    let field_opaque = self
+                        .field_opaque
+                        .get(&(struct_id, i as u32))
+                        .map(|tr| Opaque::Trait(tr.clone()))
+                        .unwrap_or(Opaque::None);
+                    out.extend(self.let_pattern_opaque(b, &sub_pat, part, field_opaque, span)?);
                 }
                 if !rest && let Some(i) = seen.iter().position(|&s| !s) {
                     return err(
@@ -5751,6 +5924,7 @@ impl<'a> Lowerer<'a> {
                 let (domain, key_ty) = self.domain_want(b, &binder.domain, key_want)?;
                 let local = b.bind(&k.text(), key_ty, binder.pattern.span);
                 let value = self.expr(b, value, value_want)?;
+                self.forbid_opaque_expr(b, &value, "`Map`")?;
                 let ty = self.intern(Type::Map(key_ty, value.ty));
                 let kind = K::MapOf { local, domain: Box::new(domain), value: Box::new(value) };
                 Ok(self.mk(kind, ty, span))
@@ -5802,6 +5976,7 @@ impl<'a> Lowerer<'a> {
                 parts.push((local, self.mk(K::Component(whole, i as u32), part_ty, *name_span)));
             }
             let value = with_lets(parts, self.expr(b, value, value_want)?);
+            self.forbid_opaque_expr(b, &value, "`Map`")?;
             let ty = self.intern(Type::Map(key_ty, value.ty));
             let domain = Box::new(ir::Domain::Set(keys));
             Ok(self.mk(K::MapOf { local: whole, domain, value: Box::new(value) }, ty, span))
@@ -6243,7 +6418,10 @@ impl<'a> Lowerer<'a> {
             }
             Stmt::RequireLet { pattern, value, .. } => {
                 let scrutinee = self.expr(b, value, None)?;
+                let scr_opaque = self.expr_opaque(b, &scrutinee);
+                let pat_span = pattern.span;
                 let pattern = self.pattern(b, pattern, scrutinee.ty, &mut None)?;
+                self.propagate_pattern_opaque(b, &pattern, scrutinee.ty, &scr_opaque, pat_span)?;
                 if self.missing(scrutinee.ty, &[&pattern]).is_none() {
                     return err(
                         value.span,
@@ -6428,12 +6606,20 @@ impl<'a> Lowerer<'a> {
             ExprKind::If { .. } => self.if_step(b, e, state),
             ExprKind::Match { scrutinee, arms } => {
                 let scrutinee = self.expr(b, scrutinee, None)?;
+                let scr_opaque = self.expr_opaque(b, &scrutinee);
                 let bool_ty = self.bool_ty();
                 let mut lowered: Vec<(ir::Pattern, Option<ir::Expr>, ir::Step)> = Vec::new();
                 for arm in arms {
                     b.enter();
                     let result = (|| {
                         let pattern = self.pattern(b, &arm.pattern, scrutinee.ty, &mut None)?;
+                        self.propagate_pattern_opaque(
+                            b,
+                            &pattern,
+                            scrutinee.ty,
+                            &scr_opaque,
+                            arm.pattern.span,
+                        )?;
                         let guard = match &arm.guard {
                             Some(g) => Some(self.expr(b, g, Some(bool_ty))?),
                             None => None,
@@ -6577,6 +6763,9 @@ impl<'a> Lowerer<'a> {
                 if let Some(call) = self.action_call(b, e)? {
                     self.expect_ty(call.state, state, e.span)?;
                     let local = b.bind("(step)", call.state, e.span);
+                    if call.opaque.is_opaque() {
+                        b.local_opaque.insert(local, call.opaque);
+                    }
                     let yielded = self.mk(ir::ExprKind::Local(local), call.state, e.span);
                     return Ok(ir::Step::Bind {
                         local,
@@ -6644,14 +6833,24 @@ impl<'a> Lowerer<'a> {
                     else {
                         return Ok(None);
                     };
-                    let mut lowered = vec![recv];
-                    lowered.extend(self.call_args(
+                    let rest_args = self.call_args(
                         b,
                         args,
                         &params[1..],
                         &format!("{trait_key}::{}", method.text),
                         e.span,
-                    )?);
+                    )?;
+                    let spans: Vec<Span> = args.iter().map(|a| a.value.span).collect();
+                    let exp = sig.param_opaque.get(1..).unwrap_or(&[]);
+                    self.check_call_arg_opacity(
+                        b,
+                        &rest_args,
+                        &spans,
+                        exp,
+                        &format!("{trait_key}::{}", method.text),
+                    )?;
+                    let mut lowered = vec![recv];
+                    lowered.extend(rest_args);
                     return Ok(Some(ActionCall {
                         action: id,
                         args: lowered,
@@ -6677,14 +6876,24 @@ impl<'a> Lowerer<'a> {
                         format!("{key} doesn't take `self`; call it as `{key}(..)`"),
                     );
                 }
+                let rest_args = self.call_args(b, args, &params[1..], &key, e.span)?;
+                let spans: Vec<Span> = args.iter().map(|a| a.value.span).collect();
+                let exp = self
+                    .action_param_opaque
+                    .get(&id)
+                    .and_then(|v| v.get(1..))
+                    .unwrap_or(&[])
+                    .to_vec();
+                self.check_call_arg_opacity(b, &rest_args, &spans, &exp, &key)?;
                 let mut lowered = vec![recv];
-                lowered.extend(self.call_args(b, args, &params[1..], &key, e.span)?);
+                lowered.extend(rest_args);
+                let opaque = self.action_ret_opaque.get(&id).cloned().unwrap_or(Opaque::None);
                 Ok(Some(ActionCall {
                     action: id,
                     args: lowered,
                     params,
                     state: ret,
-                    opaque: Opaque::None,
+                    opaque,
                 }))
             }
             ExprKind::Call { callee, args } => {
@@ -6721,6 +6930,14 @@ impl<'a> Lowerer<'a> {
                                     b.trait_ctor_span = Some(self.sp(e.span));
                                 }
                                 let lowered = self.call_args(b, args, &params, &label, e.span)?;
+                                let spans: Vec<Span> = args.iter().map(|a| a.value.span).collect();
+                                self.check_call_arg_opacity(
+                                    b,
+                                    &lowered,
+                                    &spans,
+                                    &sig.param_opaque,
+                                    &label,
+                                )?;
                                 return Ok(Some(ActionCall {
                                     action: id,
                                     args: lowered,
@@ -6749,12 +6966,17 @@ impl<'a> Lowerer<'a> {
                             return Ok(None);
                         };
                         let lowered = self.call_args(b, args, &params, &label, e.span)?;
+                        let spans: Vec<Span> = args.iter().map(|a| a.value.span).collect();
+                        let exp = self.action_param_opaque.get(&id).cloned().unwrap_or_default();
+                        self.check_call_arg_opacity(b, &lowered, &spans, &exp, &label)?;
+                        let opaque =
+                            self.action_ret_opaque.get(&id).cloned().unwrap_or(Opaque::None);
                         return Ok(Some(ActionCall {
                             action: id,
                             args: lowered,
                             params,
                             state: ret,
-                            opaque: Opaque::None,
+                            opaque,
                         }));
                     }
                     return Ok(None);
@@ -6799,11 +7021,19 @@ impl<'a> Lowerer<'a> {
                                 if b.trait_ctor_span.is_none() && sig.ret_opaque.is_opaque() {
                                     b.trait_ctor_span = Some(self.sp(e.span));
                                 }
-                                let args =
+                                let lowered =
                                     self.call_args(b, args, &params, &path.text(), e.span)?;
+                                let spans: Vec<Span> = args.iter().map(|a| a.value.span).collect();
+                                self.check_call_arg_opacity(
+                                    b,
+                                    &lowered,
+                                    &spans,
+                                    &sig.param_opaque,
+                                    &path.text(),
+                                )?;
                                 return Ok(Some(ActionCall {
                                     action: id,
-                                    args,
+                                    args: lowered,
                                     params,
                                     state: ret,
                                     opaque: sig.ret_opaque,
@@ -6829,8 +7059,12 @@ impl<'a> Lowerer<'a> {
                 let Some(Callable::Action { id, params, ret }) = callable else {
                     return Ok(None);
                 };
-                let args = self.call_args(b, args, &params, &key, e.span)?;
-                Ok(Some(ActionCall { action: id, args, params, state: ret, opaque: Opaque::None }))
+                let lowered = self.call_args(b, args, &params, &key, e.span)?;
+                let spans: Vec<Span> = args.iter().map(|a| a.value.span).collect();
+                let exp = self.action_param_opaque.get(&id).cloned().unwrap_or_default();
+                self.check_call_arg_opacity(b, &lowered, &spans, &exp, &key)?;
+                let opaque = self.action_ret_opaque.get(&id).cloned().unwrap_or(Opaque::None);
+                Ok(Some(ActionCall { action: id, args: lowered, params, state: ret, opaque }))
             }
             _ => Ok(None),
         }

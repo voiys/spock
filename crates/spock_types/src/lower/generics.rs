@@ -12,7 +12,7 @@ use spock_syntax::{
 
 use super::{
     Callable, Ctx, Lowerer, R, err,
-    traits::{TraitDef, TraitImpl, TraitMethodSig, trait_impl_key},
+    traits::{Opaque, TraitDef, TraitImpl, TraitMethodSig, trait_impl_key},
 };
 
 /// Upper bound on monomorphized instances of a single generic item (prevents infinite
@@ -26,6 +26,7 @@ const MAX_MONO_TYPE_NODES: usize = 256;
 pub(super) struct MonoBody<'a> {
     pub unit: usize,
     pub owner_ty: Option<Ty>,
+    pub impl_trait: Option<String>,
     pub key: String,
     pub item: &'a FnItem,
     pub subst: HashMap<String, Ty>,
@@ -283,22 +284,18 @@ impl<'a> Lowerer<'a> {
                 this.mono_origin.insert(id, (key.to_owned(), arg_tys.to_vec()));
                 let fields = this.fields(&item.fields, None)?;
                 for (idx, decl) in item.fields.iter().enumerate() {
-                    if let TypeExprKind::AnyTrait(path, targs) = &decl.ty.kind {
-                        let trait_key = if targs.is_empty() {
-                            this.qualify(path)
-                        } else {
-                            let (k, _) =
-                                this.instantiate_generic_trait(path, targs, decl.ty.span)?;
-                            k
-                        };
-                        this.field_opaque.insert((id, idx as u32), trait_key.clone());
-                        this.carrier_fields.entry(id).or_default().push((
-                            idx as u32,
-                            decl.name.text.clone(),
-                            trait_key,
-                        ));
-                    } else {
-                        this.forbid_any_trait_nested(&decl.ty, "a composite type")?;
+                    match this.type_expr_opaque(&decl.ty, None) {
+                        Opaque::Trait(trait_key) => {
+                            this.field_opaque.insert((id, idx as u32), trait_key.clone());
+                            this.carrier_fields.entry(id).or_default().push((
+                                idx as u32,
+                                decl.name.text.clone(),
+                                trait_key,
+                            ));
+                        }
+                        _ => {
+                            this.forbid_any_trait_nested(&decl.ty, "a composite type")?;
+                        }
                     }
                 }
                 this.program.types[id.index()].kind = TypeDefKind::Struct(fields);
@@ -341,6 +338,7 @@ impl<'a> Lowerer<'a> {
                             this.pending_mono_bodies.push(MonoBody {
                                 unit: imp_unit,
                                 owner_ty: Some(struct_ty),
+                                impl_trait: None,
                                 key,
                                 item: f,
                                 subst: subst.clone(),
@@ -644,6 +642,7 @@ impl<'a> Lowerer<'a> {
                                 this.pending_mono_bodies.push(MonoBody {
                                     unit: imp.unit,
                                     owner_ty: Some(impl_ty),
+                                    impl_trait: Some(inst_key.clone()),
                                     key,
                                     item: f,
                                     subst: impl_subst.clone(),
@@ -671,11 +670,14 @@ impl<'a> Lowerer<'a> {
                     let res = (|| {
                         for m in &trait_item.items {
                             let mut params = Vec::new();
+                            let mut param_opaque = Vec::new();
                             if m.self_param.is_some() {
                                 params.push(bound_ty);
+                                param_opaque.push(Opaque::Trait(inst_key.clone()));
                             }
                             for p in &m.params {
                                 params.push(this.ty(&p.ty)?);
+                                param_opaque.push(this.type_expr_opaque(&p.ty, Some(&inst_key)));
                             }
                             let ret = this.ty(&m.ret)?;
                             let ret_opaque = this.type_expr_opaque(&m.ret, Some(&inst_key));
@@ -690,6 +692,7 @@ impl<'a> Lowerer<'a> {
                                     kind: m.kind,
                                     self_mode: m.self_param.map(|s| s.mode),
                                     params,
+                                    param_opaque,
                                     ret,
                                     ret_opaque,
                                     impl_key,
@@ -750,6 +753,13 @@ impl<'a> Lowerer<'a> {
             params.push(self.ty(&p.ty)?);
         }
         let ret = self.ty(&f.ret)?;
+        let mut param_opaque = Vec::with_capacity(params.len());
+        if f.self_param.is_some() {
+            param_opaque.push(Opaque::None);
+        }
+        for p in &f.params {
+            param_opaque.push(self.type_expr_opaque(&p.ty, None));
+        }
         let callable = match f.kind {
             FnKind::Fn => {
                 let id = FnId(self.program.fns.len() as u32);
@@ -769,14 +779,17 @@ impl<'a> Lowerer<'a> {
                 if f.is_spec {
                     self.spec_fns.insert(id);
                 }
-                if let Some(tr_key) = trait_inst_key {
-                    if let Some(sp) = f.self_param {
-                        self.fn_self_mode.insert(id, sp.mode);
-                    }
-                    let ret_op = self.type_expr_opaque(&f.ret, Some(tr_key));
-                    if ret_op.is_opaque() {
-                        self.fn_ret_opaque.insert(id, ret_op);
-                    }
+                if param_opaque.iter().any(Opaque::is_opaque) {
+                    self.fn_param_opaque.insert(id, param_opaque);
+                }
+                if trait_inst_key.is_some()
+                    && let Some(sp) = f.self_param
+                {
+                    self.fn_self_mode.insert(id, sp.mode);
+                }
+                let ret_op = self.type_expr_opaque(&f.ret, trait_inst_key);
+                if ret_op.is_opaque() {
+                    self.fn_ret_opaque.insert(id, ret_op);
                 }
                 Callable::Fn { id, params, ret }
             }
@@ -792,8 +805,16 @@ impl<'a> Lowerer<'a> {
                 if let Some(sp) = f.self_param {
                     self.action_self_mode.insert(id, sp.mode);
                 }
+                if param_opaque.iter().any(Opaque::is_opaque) {
+                    self.action_param_opaque.insert(id, param_opaque);
+                }
                 if trait_inst_key.is_some() {
                     self.trait_actions.insert(id);
+                } else {
+                    let ret_op = self.type_expr_opaque(&f.ret, None);
+                    if ret_op.is_opaque() {
+                        self.action_ret_opaque.insert(id, ret_op);
+                    }
                 }
                 Callable::Action { id, params, ret }
             }
@@ -965,7 +986,9 @@ impl<'a> Lowerer<'a> {
         let mut errors = Vec::new();
         while let Some(mb) = self.pending_mono_bodies.pop() {
             let res = self.in_unit(mb.unit, |this| {
-                this.with_subst(mb.subst, |this| this.define_body(&mb.key, mb.owner_ty, mb.item))
+                this.with_subst(mb.subst, |this| {
+                    this.define_body(&mb.key, mb.owner_ty, mb.impl_trait.as_deref(), mb.item)
+                })
             });
             if let Err(e) = res {
                 errors.push(e);
@@ -1008,14 +1031,17 @@ impl<'a> Lowerer<'a> {
             .zip(arg_tys.iter())
             .map(|(p, &t)| (p.text.clone(), t))
             .collect();
-        let (params, ret) = self.in_unit(unit, |this| {
+        let (params, param_opaque, ret, ret_opaque) = self.in_unit(unit, |this| {
             this.with_subst(subst.clone(), |this| {
                 let mut params = Vec::with_capacity(item.params.len());
+                let mut param_opaque = Vec::with_capacity(item.params.len());
                 for p in &item.params {
                     params.push(this.ty(&p.ty)?);
+                    param_opaque.push(this.type_expr_opaque(&p.ty, None));
                 }
                 let ret = this.ty(&item.ret)?;
-                Ok((params, ret))
+                let ret_opaque = this.type_expr_opaque(&item.ret, None);
+                Ok((params, param_opaque, ret, ret_opaque))
             })
         })?;
         let id = FnId(self.program.fns.len() as u32);
@@ -1031,9 +1057,22 @@ impl<'a> Lowerer<'a> {
         if item.is_spec {
             self.spec_fns.insert(id);
         }
+        if param_opaque.iter().any(Opaque::is_opaque) {
+            self.fn_param_opaque.insert(id, param_opaque);
+        }
+        if ret_opaque.is_opaque() {
+            self.fn_ret_opaque.insert(id, ret_opaque);
+        }
         self.callables.insert(mangled.clone(), Callable::Fn { id, params: params.clone(), ret });
         self.mono_fns.insert(cache_key, mangled.clone());
-        self.pending_mono_bodies.push(MonoBody { unit, owner_ty: None, key: mangled, item, subst });
+        self.pending_mono_bodies.push(MonoBody {
+            unit,
+            owner_ty: None,
+            impl_trait: None,
+            key: mangled,
+            item,
+            subst,
+        });
         Ok((id, params, ret))
     }
 
@@ -1074,6 +1113,9 @@ impl<'a> Lowerer<'a> {
                 );
             }
             let lowered = self.call_args(b, args, &params, &item.name.text, span)?;
+            let spans: Vec<Span> = args.iter().map(|a| a.value.span).collect();
+            let exp = self.fn_param_opaque.get(&id).cloned().unwrap_or_default();
+            self.check_call_arg_opacity(b, &lowered, &spans, &exp, &item.name.text)?;
             return Ok(self.mk(ir::ExprKind::Call(id, lowered), ret, span));
         }
 
@@ -1223,11 +1265,15 @@ impl<'a> Lowerer<'a> {
             );
         }
         let mut final_args = Vec::with_capacity(args.len());
+        let mut arg_spans = Vec::with_capacity(args.len());
         for (i, (opt_ir, &expected)) in lowered_args.into_iter().zip(&params).enumerate() {
             let ir_expr = opt_ir.expect("arg lowered");
             self.expect_ty(ir_expr.ty, expected, args[i].value.span)?;
             final_args.push(self.coerce_expr(b, ir_expr, expected));
+            arg_spans.push(args[i].value.span);
         }
+        let exp = self.fn_param_opaque.get(&id).cloned().unwrap_or_default();
+        self.check_call_arg_opacity(b, &final_args, &arg_spans, &exp, &item.name.text)?;
         Ok(self.mk(ir::ExprKind::Call(id, final_args), ret, span))
     }
 
@@ -1278,7 +1324,7 @@ impl<'a> Lowerer<'a> {
             arg_tys.push(concrete);
         }
         let (id, params, ret) = self.instantiate_generic_fn(key, &arg_tys, span)?;
-        Ok(self.lower_fn_ref_expr(id, params, ret, span))
+        self.lower_fn_ref_expr(id, params, ret, span)
     }
 
     /// Unifies a syntactic type pattern (which may mention type parameters in `tparams`) against a

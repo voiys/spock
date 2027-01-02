@@ -246,6 +246,9 @@ impl<'a> Lowerer<'a> {
             if cap_name == "self" {
                 inner.self_capture = Some(inner_id);
             }
+            if let Some(op) = b.local_opaque.get(outer_id).cloned() {
+                inner.local_opaque.insert(inner_id, op);
+            }
             capture_tys.push(cap_ty);
             capture_args.push(self.mk(ir::ExprKind::Local(*outer_id), cap_ty, span));
         }
@@ -282,6 +285,7 @@ impl<'a> Lowerer<'a> {
             self.expr(&mut inner, body, want_ret)?
         };
         let mut lowered_body = super::with_lets(param_lets, lowered_body);
+        self.forbid_opaque_expr(&inner, &lowered_body, "a closure")?;
         let ret_ty = match want_ret {
             Some(expected) => {
                 self.expect_ty(lowered_body.ty, expected, body.span)?;
@@ -362,13 +366,19 @@ impl<'a> Lowerer<'a> {
         params: Vec<Ty>,
         ret: Ty,
         span: Span,
-    ) -> ir::Expr {
+    ) -> R<ir::Expr> {
+        if self.fn_param_opaque.contains_key(&fn_id) || self.fn_ret_opaque.contains_key(&fn_id) {
+            return err(
+                span,
+                "a function using `any Trait` cannot be used as a first-class function value",
+            );
+        }
         let fn_ty = self.intern_fn_type(params.clone(), ret, span);
         let idx = self.fn_type_index(fn_ty).expect("interned fn type");
         let type_id = self.fn_types[idx].type_id;
 
         if let Some(&existing_ctor) = self.fn_types[idx].fn_ref_ctors.get(&fn_id) {
-            return self.mk(ir::ExprKind::Ctor(type_id, existing_ctor, Vec::new()), fn_ty, span);
+            return Ok(self.mk(ir::ExprKind::Ctor(type_id, existing_ctor, Vec::new()), fn_ty, span));
         }
 
         let ctor_idx = self.fn_types[idx].arms.len() as u32;
@@ -403,7 +413,7 @@ impl<'a> Lowerer<'a> {
             body,
         });
 
-        self.mk(ir::ExprKind::Ctor(type_id, ctor_idx, Vec::new()), fn_ty, span)
+        Ok(self.mk(ir::ExprKind::Ctor(type_id, ctor_idx, Vec::new()), fn_ty, span))
     }
 
     /// Lowers a call `callee_ir(args..)` where `callee_ir` evaluates to a defunctionalized
@@ -422,9 +432,13 @@ impl<'a> Lowerer<'a> {
             let entry = &self.fn_types[idx];
             (entry.apply_fn, entry.sig.params.clone(), entry.sig.ret)
         };
-        let mut lowered = Vec::with_capacity(1 + args.len());
+        let call_args = self.call_args(b, args, &params, "function value", span)?;
+        for arg in &call_args {
+            self.forbid_opaque_expr(b, arg, "a function value call")?;
+        }
+        let mut lowered = Vec::with_capacity(1 + call_args.len());
         lowered.push(callee_ir);
-        lowered.extend(self.call_args(b, args, &params, "function value", span)?);
+        lowered.extend(call_args);
         Ok(self.mk(ir::ExprKind::Call(apply_fn, lowered), ret, span))
     }
 
@@ -490,7 +504,7 @@ impl<'a> Lowerer<'a> {
                     if let Some(super::Callable::Fn { id, params, ret }) =
                         self.callables.get(&key).cloned()
                     {
-                        self.lower_fn_ref_expr(id, params, ret, span)
+                        self.lower_fn_ref_expr(id, params, ret, span)?
                     } else if self.generic_fns.contains_key(&key) {
                         // Try to instantiate generic `fn` from `param_tys` + `ret_hint`!
                         self.instantiate_generic_fn_as_value(&key, param_tys, ret_hint, span)?

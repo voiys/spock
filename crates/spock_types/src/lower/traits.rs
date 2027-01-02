@@ -34,6 +34,14 @@ impl Opaque {
             Opaque::Tuple(items) => items.iter().any(Opaque::is_opaque),
         }
     }
+
+    pub(super) fn first_trait(&self) -> Option<&str> {
+        match self {
+            Opaque::None => None,
+            Opaque::Trait(tr) => Some(tr.as_str()),
+            Opaque::Tuple(items) => items.iter().find_map(Opaque::first_trait),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -42,6 +50,7 @@ pub(super) struct TraitMethodSig {
     pub kind: FnKind,
     pub self_mode: Option<SelfMode>,
     pub params: Vec<Ty>,
+    pub param_opaque: Vec<Opaque>,
     pub ret: Ty,
     pub ret_opaque: Opaque,
     /// Callable key of the bound implementation's method: `<Concrete as Trait>::method`.
@@ -914,9 +923,23 @@ impl<'a> Lowerer<'a> {
         )
     }
 
-    /// Computes the abstract `Opaque` shape of a `TypeExpr`, treating `Self` as `self_opaque`.
+    /// Computes the abstract `Opaque` shape of a `TypeExpr`, treating `Self` as `self_opaque`
+    /// and expanding non-generic and generic transparent type aliases.
     pub(super) fn type_expr_opaque(&mut self, t: &TypeExpr, self_opaque: Option<&str>) -> Opaque {
-        match &t.kind {
+        if self.traits.is_empty() && self.generic_traits.is_empty() {
+            return Opaque::None;
+        }
+        let mut seen = HashSet::new();
+        self.type_expr_opaque_inner(t, self_opaque, &mut seen)
+    }
+
+    fn type_expr_opaque_inner(
+        &mut self,
+        t: &TypeExpr,
+        self_opaque: Option<&str>,
+        seen: &mut HashSet<String>,
+    ) -> Opaque {
+        crate::grow_stack(|| match &t.kind {
             TypeExprKind::AnyTrait(path, args) => {
                 if args.is_empty() {
                     Opaque::Trait(self.qualify(path))
@@ -935,9 +958,55 @@ impl<'a> Lowerer<'a> {
                     None => Opaque::None,
                 }
             }
+            TypeExprKind::Path(path, args) => {
+                let (unit, rest) = self.resolve_path(path);
+                if rest.len() == 1 {
+                    let qkey = format!("{}{}", self.units[unit].prefix, rest[0]);
+                    if args.is_empty()
+                        && let Some(TypeName::Alias(idx)) = self.types.get(&qkey).copied()
+                        && seen.insert(qkey.clone())
+                    {
+                        let (base, aunit) = (self.aliases[idx].base, self.aliases[idx].unit);
+                        let res = self
+                            .in_unit(aunit, |this| {
+                                Ok(this.type_expr_opaque_inner(base, None, seen))
+                            })
+                            .expect("infallible");
+                        seen.remove(&qkey);
+                        return res;
+                    }
+                    if let Some(&(item, gunit)) = self.generic_types.get(&qkey)
+                        && let ast::TypeDef::Alias(target) = &item.def
+                        && item.type_params.len() == args.len()
+                        && seen.insert(qkey.clone())
+                    {
+                        let arg_tys: Option<Vec<Ty>> =
+                            args.iter().map(|a| self.ty(a).ok()).collect();
+                        let res = if let Some(arg_tys) = arg_tys {
+                            let subst: HashMap<String, Ty> = item
+                                .type_params
+                                .iter()
+                                .zip(arg_tys)
+                                .map(|(p, ty)| (p.text.clone(), ty))
+                                .collect();
+                            self.in_unit(gunit, |this| {
+                                this.with_subst(subst, |this| {
+                                    Ok(this.type_expr_opaque_inner(target, None, seen))
+                                })
+                            })
+                            .expect("infallible")
+                        } else {
+                            Opaque::None
+                        };
+                        seen.remove(&qkey);
+                        return res;
+                    }
+                }
+                Opaque::None
+            }
             TypeExprKind::Tuple(items) => {
                 let parts: Vec<Opaque> =
-                    items.iter().map(|i| self.type_expr_opaque(i, self_opaque)).collect();
+                    items.iter().map(|i| self.type_expr_opaque_inner(i, self_opaque, seen)).collect();
                 if parts.iter().any(Opaque::is_opaque) {
                     Opaque::Tuple(parts)
                 } else {
@@ -945,38 +1014,343 @@ impl<'a> Lowerer<'a> {
                 }
             }
             _ => Opaque::None,
-        }
+        })
     }
 
-    /// Rejects `any Trait` inside containers (`Set`, `Map`, `Seq`, `Option`) or variant payloads
-    /// where linear/opaque values could be duplicated or inspected.
+    /// Rejects `any Trait` inside containers (`Set`, `Map`, `Seq`, `Option`, `Result`), variant
+    /// payloads, generic type arguments, function types, or constants — including through type
+    /// aliases.
     pub(super) fn forbid_any_trait_nested(&self, t: &TypeExpr, where_ctx: &str) -> R<()> {
         if self.traits.is_empty() && self.generic_traits.is_empty() {
             return Ok(());
         }
-        let mut stack = vec![t];
-        while let Some(cur) = stack.pop() {
-            match &cur.kind {
-                TypeExprKind::AnyTrait(path, _) => {
-                    return err(
-                        cur.span,
-                        format!(
-                            "`any {}` cannot appear inside {where_ctx}; store it directly in a struct field",
-                            path.text()
-                        ),
+        let mut seen = HashSet::new();
+        self.forbid_any_trait_nested_in(self.cur, t, t.span, true, where_ctx, &mut seen)
+    }
+
+    fn forbid_any_trait_nested_in(
+        &self,
+        unit: usize,
+        t: &TypeExpr,
+        report_span: Span,
+        use_own_span: bool,
+        where_ctx: &str,
+        seen: &mut HashSet<String>,
+    ) -> R<()> {
+        crate::grow_stack(|| match &t.kind {
+            TypeExprKind::AnyTrait(path, _) => err(
+                if use_own_span { t.span } else { report_span },
+                format!(
+                    "`any {}` cannot appear inside {where_ctx}; store it directly in a struct field",
+                    path.text()
+                ),
+            ),
+            TypeExprKind::Path(path, args) => {
+                for arg in args {
+                    self.forbid_any_trait_nested_in(
+                        unit,
+                        arg,
+                        if use_own_span { arg.span } else { report_span },
+                        use_own_span,
+                        where_ctx,
+                        seen,
+                    )?;
+                }
+                let (_, qkey) = resolved_name(&self.units, unit, path);
+                let span_for_alias = if use_own_span { t.span } else { report_span };
+                if args.is_empty()
+                    && let Some(TypeName::Alias(idx)) = self.types.get(&qkey).copied()
+                    && seen.insert(qkey.clone())
+                {
+                    let res = self.forbid_any_trait_nested_in(
+                        self.aliases[idx].unit,
+                        self.aliases[idx].base,
+                        span_for_alias,
+                        false,
+                        where_ctx,
+                        seen,
                     );
+                    seen.remove(&qkey);
+                    return res;
                 }
-                TypeExprKind::Path(_, args) | TypeExprKind::Tuple(args) => {
-                    stack.extend(args.iter());
+                if let Some(&(item, gunit)) = self.generic_types.get(&qkey)
+                    && let ast::TypeDef::Alias(target) = &item.def
+                    && seen.insert(qkey.clone())
+                {
+                    let res = self.forbid_any_trait_nested_in(
+                        gunit,
+                        target,
+                        span_for_alias,
+                        false,
+                        where_ctx,
+                        seen,
+                    );
+                    seen.remove(&qkey);
+                    return res;
                 }
-                TypeExprKind::Range { .. } => {}
-                TypeExprKind::Fn { params, ret } => {
-                    stack.extend(params.iter());
-                    stack.push(ret);
-                }
+                Ok(())
             }
+            TypeExprKind::Tuple(args) => {
+                for arg in args {
+                    self.forbid_any_trait_nested_in(
+                        unit,
+                        arg,
+                        if use_own_span { arg.span } else { report_span },
+                        use_own_span,
+                        where_ctx,
+                        seen,
+                    )?;
+                }
+                Ok(())
+            }
+            TypeExprKind::Range { .. } => Ok(()),
+            TypeExprKind::Fn { params, ret } => {
+                for p in params {
+                    self.forbid_any_trait_nested_in(
+                        unit,
+                        p,
+                        if use_own_span { p.span } else { report_span },
+                        use_own_span,
+                        where_ctx,
+                        seen,
+                    )?;
+                }
+                self.forbid_any_trait_nested_in(
+                    unit,
+                    ret,
+                    if use_own_span { ret.span } else { report_span },
+                    use_own_span,
+                    where_ctx,
+                    seen,
+                )
+            }
+        })
+    }
+
+    /// Rejects storing or passing an opaque `any Trait` expression (or tuple containing one)
+    /// into a container, variant payload, closure, or higher-order callback.
+    pub(super) fn forbid_opaque_expr(&self, b: &Body, e: &ir::Expr, where_ctx: &str) -> R<()> {
+        if let Some(tr) = self.expr_opaque(b, e).first_trait() {
+            return err(
+                Span { lo: e.span.lo, hi: e.span.hi },
+                format!(
+                    "`any {tr}` cannot appear inside {where_ctx}; store it directly in a struct field"
+                ),
+            );
         }
         Ok(())
+    }
+
+    /// Checks that each lowered argument matches the callee's declared `any Trait` opacity.
+    pub(super) fn check_call_arg_opacity(
+        &self,
+        b: &Body,
+        lowered: &[ir::Expr],
+        arg_spans: &[Span],
+        expected: &[Opaque],
+        callee_name: &str,
+    ) -> R<()> {
+        if self.field_opaque.is_empty()
+            && b.local_opaque.is_empty()
+            && self.fn_ret_opaque.is_empty()
+            && expected.iter().all(|o| !o.is_opaque())
+        {
+            return Ok(());
+        }
+        for (i, arg) in lowered.iter().enumerate() {
+            let exp = expected.get(i).unwrap_or(&Opaque::None);
+            let got = self.expr_opaque(b, arg);
+            if got == *exp {
+                continue;
+            }
+            let sp = arg_spans
+                .get(i)
+                .copied()
+                .unwrap_or(Span { lo: arg.span.lo, hi: arg.span.hi });
+            if let Some(tr) = exp.first_trait()
+                && !got.is_opaque()
+            {
+                return err(
+                    sp,
+                    format!(
+                        "argument to `{callee_name}` expects `any {tr}`, found concrete {}",
+                        self.show(arg.ty)
+                    ),
+                );
+            }
+            if let Some(tr) = got.first_trait() {
+                return err(
+                    sp,
+                    format!(
+                        "argument to `{callee_name}` expects {}, found opaque `any {tr}`",
+                        self.show(arg.ty)
+                    ),
+                );
+            }
+            return err(sp, format!("opaque trait mismatch in argument to `{callee_name}`"));
+        }
+        Ok(())
+    }
+
+    /// Verifies that a lowered expression's opacity matches a callable's declared return type.
+    pub(super) fn check_return_opacity(
+        &mut self,
+        b: &Body,
+        e: &ir::Expr,
+        ret_ty: &TypeExpr,
+        impl_trait: Option<&str>,
+        what: &str,
+    ) -> R<()> {
+        if self.traits.is_empty() && self.generic_traits.is_empty() {
+            return Ok(());
+        }
+        let got = self.expr_opaque(b, e);
+        let expected = self.type_expr_opaque(ret_ty, None);
+        if got == expected {
+            return Ok(());
+        }
+        if let Some(tr) = impl_trait
+            && got == self.type_expr_opaque(ret_ty, Some(tr))
+        {
+            return Ok(());
+        }
+        let sp = Span { lo: e.span.lo, hi: e.span.hi };
+        if let Some(tr) = expected.first_trait()
+            && !got.is_opaque()
+        {
+            return err(
+                sp,
+                format!("{what} expects `any {tr}`, found concrete {}", self.show(e.ty)),
+            );
+        }
+        if let Some(tr) = got.first_trait() {
+            return err(
+                sp,
+                format!("{what} expects {}, found opaque `any {tr}`", self.show(e.ty)),
+            );
+        }
+        err(sp, format!("opaque trait mismatch in {what}"))
+    }
+
+    /// Verifies that every yielded expression of an action matches its declared return opacity.
+    pub(super) fn check_step_return_opacity(
+        &mut self,
+        b: &Body,
+        step: &Step,
+        ret_ty: &TypeExpr,
+        impl_trait: Option<&str>,
+    ) -> R<()> {
+        if self.traits.is_empty() && self.generic_traits.is_empty() {
+            return Ok(());
+        }
+        crate::grow_stack(|| match step {
+            Step::Yield(e) => self.check_return_opacity(b, e, ret_ty, impl_trait, "action"),
+            Step::Random { outcome, .. } => {
+                self.check_return_opacity(b, outcome, ret_ty, impl_trait, "action")
+            }
+            Step::Stop => Ok(()),
+            Step::Let { then, .. } | Step::OneOf { then, .. } | Step::Bind { then, .. } => {
+                self.check_step_return_opacity(b, then, ret_ty, impl_trait)
+            }
+            Step::If { then, otherwise, .. } => {
+                self.check_step_return_opacity(b, then, ret_ty, impl_trait)?;
+                self.check_step_return_opacity(b, otherwise, ret_ty, impl_trait)
+            }
+            Step::Match { arms, .. } => {
+                for (_, arm) in arms {
+                    self.check_step_return_opacity(b, arm, ret_ty, impl_trait)?;
+                }
+                Ok(())
+            }
+            Step::Any(branches) => {
+                for br in branches {
+                    self.check_step_return_opacity(b, br, ret_ty, impl_trait)?;
+                }
+                Ok(())
+            }
+        })
+    }
+
+    /// Rejects destructuring opaque `any Trait` values in patterns and propagates opacity from
+    /// carrier struct fields and tuples into pattern-bound locals.
+    pub(super) fn propagate_pattern_opaque(
+        &self,
+        b: &mut Body,
+        pat: &ir::Pattern,
+        ty: Ty,
+        opaque: &Opaque,
+        span: Span,
+    ) -> R<()> {
+        if self.field_opaque.is_empty() && !opaque.is_opaque() {
+            return Ok(());
+        }
+        crate::grow_stack(|| match pat {
+            ir::Pattern::Bind(local) => {
+                if opaque.is_opaque() {
+                    b.local_opaque.insert(*local, opaque.clone());
+                }
+                Ok(())
+            }
+            ir::Pattern::Struct(sid, subs) => {
+                if let Opaque::Trait(tr) = opaque {
+                    return err(
+                        span,
+                        format!("`any {tr}` is opaque; it cannot be destructured"),
+                    );
+                }
+                let fields = match &self.program.def(*sid).kind {
+                    TypeDefKind::Struct(fs) => fs,
+                    _ => return Ok(()),
+                };
+                for (i, sub) in subs.iter().enumerate() {
+                    let fty = fields[i].ty;
+                    let fop = self
+                        .field_opaque
+                        .get(&(*sid, i as u32))
+                        .map(|tr| Opaque::Trait(tr.clone()))
+                        .unwrap_or(Opaque::None);
+                    self.propagate_pattern_opaque(b, sub, fty, &fop, span)?;
+                }
+                Ok(())
+            }
+            ir::Pattern::Ctor(tid, cidx, subs) => {
+                if let Opaque::Trait(tr) = opaque {
+                    return err(
+                        span,
+                        format!("`any {tr}` is opaque; it cannot be destructured"),
+                    );
+                }
+                let fields = match &self.program.def(*tid).kind {
+                    TypeDefKind::Variant(ctors) => &ctors[*cidx as usize].fields,
+                    _ => return Ok(()),
+                };
+                for (sub, f) in subs.iter().zip(fields.iter()) {
+                    self.propagate_pattern_opaque(b, sub, f.ty, &Opaque::None, span)?;
+                }
+                Ok(())
+            }
+            ir::Pattern::Tuple(subs) => {
+                let elem_tys = match self.program.ty(ty) {
+                    Type::Tuple(ts) => ts,
+                    _ => return Ok(()),
+                };
+                for (i, (sub, &ety)) in subs.iter().zip(elem_tys.iter()).enumerate() {
+                    let sub_op = match opaque {
+                        Opaque::Tuple(parts) => parts.get(i).cloned().unwrap_or(Opaque::None),
+                        _ => Opaque::None,
+                    };
+                    self.propagate_pattern_opaque(b, sub, ety, &sub_op, span)?;
+                }
+                Ok(())
+            }
+            ir::Pattern::Or(alts) => {
+                for alt in alts {
+                    self.propagate_pattern_opaque(b, alt, ty, opaque, span)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        })
     }
 
     /// Declares trait method signatures and verifies every `impl Trait for Struct` conforms to
@@ -1156,11 +1530,14 @@ impl<'a> Lowerer<'a> {
                     let res = (|| {
                         for m in &trait_item.items {
                             let mut params = Vec::new();
+                            let mut param_opaque = Vec::new();
                             if m.self_param.is_some() {
                                 params.push(bound_ty);
+                                param_opaque.push(Opaque::Trait(trait_key.clone()));
                             }
                             for p in &m.params {
                                 params.push(this.ty(&p.ty)?);
+                                param_opaque.push(this.type_expr_opaque(&p.ty, Some(&trait_key)));
                             }
                             let ret = this.ty(&m.ret)?;
                             let ret_opaque = this.type_expr_opaque(&m.ret, Some(&trait_key));
@@ -1175,6 +1552,7 @@ impl<'a> Lowerer<'a> {
                                     kind: m.kind,
                                     self_mode: m.self_param.map(|s| s.mode),
                                     params,
+                                    param_opaque,
                                     ret,
                                     ret_opaque,
                                     impl_key,
@@ -1261,10 +1639,17 @@ impl<'a> Lowerer<'a> {
             ir::ExprKind::Call(fn_id, _) => {
                 self.fn_ret_opaque.get(fn_id).cloned().unwrap_or(Opaque::None)
             }
-            ir::ExprKind::If { then, .. } => self.expr_opaque(b, then),
-            ir::ExprKind::Match { arms, .. } => {
-                arms.first().map(|(_, arm)| self.expr_opaque(b, arm)).unwrap_or(Opaque::None)
+            ir::ExprKind::Let { body, .. } => self.expr_opaque(b, body),
+            ir::ExprKind::Update { base, .. } => self.expr_opaque(b, base),
+            ir::ExprKind::If { then, otherwise, .. } => {
+                let t = self.expr_opaque(b, then);
+                if t.is_opaque() { t } else { self.expr_opaque(b, otherwise) }
             }
+            ir::ExprKind::Match { arms, .. } => arms
+                .iter()
+                .map(|(_, arm)| self.expr_opaque(b, arm))
+                .find(Opaque::is_opaque)
+                .unwrap_or(Opaque::None),
             _ => Opaque::None,
         })
     }
@@ -1752,7 +2137,7 @@ impl<'a> Lowerer<'a> {
                 }
                 Opaque::Tuple(items) => {
                     for (idx, item) in items.iter().enumerate() {
-                        if matches!(item, Opaque::Trait(_)) {
+                        if item.is_opaque() {
                             let label = format!("{name}.{idx}");
                             if borrowed {
                                 state.borrowed.insert(LinKey::Comp(id, idx as u32), (label, span));
@@ -1866,9 +2251,10 @@ impl<'a> Lowerer<'a> {
                 self.check_step_lin(action_id, action_name, body, otherwise, state)
             }
             Step::Match { scrutinee, arms } => {
-                self.check_expr_lin(body, scrutinee, LinUse::Borrow, state)?;
-                for (_, arm) in arms {
+                self.check_match_scrutinee_lin(body, scrutinee, arms.iter().map(|(p, _)| p), state)?;
+                for (pat, arm) in arms {
                     let mut arm_state = state.clone();
+                    self.register_pattern_linearity(pat, body, &mut arm_state);
                     self.check_step_lin(action_id, action_name, body, arm, &mut arm_state)?;
                 }
                 Ok(())
@@ -1927,7 +2313,7 @@ impl<'a> Lowerer<'a> {
                         }
                         Opaque::Tuple(items) => {
                             for (idx, item) in items.iter().enumerate() {
-                                if matches!(item, Opaque::Trait(_)) {
+                                if item.is_opaque() {
                                     self.use_key(
                                         LinKey::Comp(*id, idx as u32),
                                         &format!("{lname}.{idx}"),
@@ -1958,26 +2344,33 @@ impl<'a> Lowerer<'a> {
                 Ok(())
             }
             K::Field(base, fidx) => {
-                if let K::Local(id) = base.kind
-                    && let Type::Def(struct_id) = *self.program.ty(base.ty)
-                {
-                    if self.field_opaque.contains_key(&(struct_id, *fidx)) {
-                        let lname = &body.locals[id.index()].name;
-                        let fname = match &self.program.def(struct_id).kind {
-                            TypeDefKind::Struct(fs) => fs[*fidx as usize].name.as_str(),
-                            _ => "",
-                        };
-                        return self.use_key(
-                            LinKey::Field(id, *fidx),
-                            &format!("{lname}.{fname}"),
-                            e.span,
-                            mode,
-                            state,
-                        );
+                if let Type::Def(struct_id) = *self.program.ty(base.ty) {
+                    let field_is_opaque = self.field_opaque.contains_key(&(struct_id, *fidx));
+                    if let K::Local(id) = base.kind {
+                        if field_is_opaque {
+                            let lname = &body.locals[id.index()].name;
+                            let fname = match &self.program.def(struct_id).kind {
+                                TypeDefKind::Struct(fs) => fs[*fidx as usize].name.as_str(),
+                                _ => "",
+                            };
+                            return self.use_key(
+                                LinKey::Field(id, *fidx),
+                                &format!("{lname}.{fname}"),
+                                e.span,
+                                mode,
+                                state,
+                            );
+                        }
+                        // Accessing a non-trait field of a carrier local does not touch its trait
+                        // fields (partial moves on `self.net` still allow reading `self.has`).
+                        return Ok(());
                     }
-                    // Accessing a non-trait field of a carrier local does not touch its trait
-                    // fields (partial moves on `self.net` still allow reading `self.has`).
-                    return Ok(());
+                    return self.check_expr_lin(
+                        body,
+                        base,
+                        if field_is_opaque { mode } else { LinUse::Borrow },
+                        state,
+                    );
                 }
                 self.check_expr_lin(body, base, LinUse::Borrow, state)
             }
@@ -1985,7 +2378,7 @@ impl<'a> Lowerer<'a> {
                 if let K::Local(id) = base.kind
                     && let Some(Opaque::Tuple(items)) = body.local_opaque.get(&id)
                 {
-                    if matches!(items.get(*cidx as usize), Some(Opaque::Trait(_))) {
+                    if items.get(*cidx as usize).is_some_and(Opaque::is_opaque) {
                         let lname = &body.locals[id.index()].name;
                         return self.use_key(
                             LinKey::Comp(id, *cidx),
@@ -2002,9 +2395,14 @@ impl<'a> Lowerer<'a> {
                 self.check_expr_lin(body, base, mode, state)
             }
             K::Call(fn_id, args) => {
-                let recv_mode = self.fn_self_mode.get(fn_id).copied().unwrap_or(SelfMode::Borrow);
+                let recv_mode = self.fn_self_mode.get(fn_id).copied();
+                let returns_opaque = self.fn_ret_opaque.contains_key(fn_id);
                 for (i, arg) in args.iter().enumerate() {
-                    let arg_mode = if i == 0 && recv_mode == SelfMode::Move {
+                    let arg_mode = if i == 0 && recv_mode == Some(SelfMode::Move) {
+                        LinUse::Move
+                    } else if i == 0 && recv_mode == Some(SelfMode::Borrow) {
+                        LinUse::Borrow
+                    } else if returns_opaque {
                         LinUse::Move
                     } else {
                         LinUse::Borrow
@@ -2075,10 +2473,11 @@ impl<'a> Lowerer<'a> {
                 Ok(())
             }
             K::Match { scrutinee, arms } => {
-                self.check_expr_lin(body, scrutinee, LinUse::Borrow, state)?;
+                self.check_match_scrutinee_lin(body, scrutinee, arms.iter().map(|(p, _)| p), state)?;
                 let mut merged: Option<LinState> = None;
-                for (_, arm) in arms {
+                for (pat, arm) in arms {
                     let mut s = state.clone();
+                    self.register_pattern_linearity(pat, body, &mut s);
                     self.check_expr_lin(body, arm, mode, &mut s)?;
                     match &mut merged {
                         None => merged = Some(s),
@@ -2153,6 +2552,78 @@ impl<'a> Lowerer<'a> {
             ir::Domain::Set(e) => self.check_expr_lin(body, e, LinUse::Borrow, state),
             ir::Domain::Type(_) => Ok(()),
         }
+    }
+
+    fn pattern_binds_linear(&self, body: &Body, pat: &ir::Pattern) -> bool {
+        match pat {
+            ir::Pattern::Bind(id) => {
+                body.local_opaque.get(id).is_some_and(Opaque::is_opaque)
+                    || matches!(
+                        *self.program.ty(body.locals[id.index()].ty),
+                        Type::Def(sid) if self.carrier_fields.contains_key(&sid)
+                    )
+            }
+            ir::Pattern::Struct(_, subs)
+            | ir::Pattern::Ctor(_, _, subs)
+            | ir::Pattern::Tuple(subs)
+            | ir::Pattern::Or(subs) => subs.iter().any(|p| self.pattern_binds_linear(body, p)),
+            _ => false,
+        }
+    }
+
+    fn register_pattern_linearity(&self, pat: &ir::Pattern, body: &Body, state: &mut LinState) {
+        match pat {
+            ir::Pattern::Bind(id) => self.register_local_linearity(*id, body, false, state),
+            ir::Pattern::Struct(_, subs)
+            | ir::Pattern::Ctor(_, _, subs)
+            | ir::Pattern::Tuple(subs)
+            | ir::Pattern::Or(subs) => {
+                for sub in subs {
+                    self.register_pattern_linearity(sub, body, state);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn check_match_scrutinee_lin<'p>(
+        &self,
+        body: &Body,
+        scrutinee: &ir::Expr,
+        patterns: impl Iterator<Item = &'p ir::Pattern>,
+        state: &mut LinState,
+    ) -> R<()> {
+        let pats: Vec<&ir::Pattern> = patterns.collect();
+        if let ir::ExprKind::Local(id) = scrutinee.kind
+            && let Type::Def(struct_id) = *self.program.ty(scrutinee.ty)
+            && let Some(fields) = self.carrier_fields.get(&struct_id)
+            && pats.iter().all(|p| matches!(p, ir::Pattern::Struct(sid, _) if *sid == struct_id))
+        {
+            let lname = &body.locals[id.index()].name;
+            for (fidx, fname, _) in fields {
+                let bound_here = pats.iter().any(|p| {
+                    matches!(p, ir::Pattern::Struct(_, subs)
+                        if subs.get(*fidx as usize).is_some_and(|s| self.pattern_binds_linear(body, s)))
+                });
+                if bound_here {
+                    self.use_key(
+                        LinKey::Field(id, *fidx),
+                        &format!("{lname}.{fname}"),
+                        scrutinee.span,
+                        LinUse::Move,
+                        state,
+                    )?;
+                }
+            }
+            return Ok(());
+        }
+        let moves = pats.iter().any(|p| self.pattern_binds_linear(body, p));
+        self.check_expr_lin(
+            body,
+            scrutinee,
+            if moves { LinUse::Move } else { LinUse::Borrow },
+            state,
+        )
     }
 
     /// Populates `Program::{traits, opaque_fields, total_actions}` after lowering and recursion

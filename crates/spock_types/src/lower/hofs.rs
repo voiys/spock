@@ -96,6 +96,7 @@ impl<'a> Lowerer<'a> {
                         param_lets.extend(self.let_pattern(b, &p.pattern, arg_ir, p.span)?);
                     }
                     let lowered_body = self.expr(b, body, want_ret)?;
+                    self.forbid_opaque_expr(b, &lowered_body, "a higher-order callback")?;
                     let lowered_body = super::with_lets(param_lets, lowered_body);
                     let ret_ty = match want_ret {
                         Some(expected) => {
@@ -212,6 +213,7 @@ impl<'a> Lowerer<'a> {
             "unwrap_or" => {
                 let mut lowered = self.call_args(b, args, &[inner], "unwrap_or", span)?;
                 let default = lowered.pop().expect("one arg");
+                self.forbid_opaque_expr(b, &default, "`unwrap_or`")?;
                 let v = b.fresh("__opt_v", inner, span);
                 let arms = vec![
                     (P::Ctor(opt_id, 0, vec![]), default),
@@ -360,6 +362,7 @@ impl<'a> Lowerer<'a> {
             "unwrap_or" => {
                 let mut lowered = self.call_args(b, args, &[ok_ty], "unwrap_or", span)?;
                 let default = lowered.pop().expect("one arg");
+                self.forbid_opaque_expr(b, &default, "`unwrap_or`")?;
                 let v = b.fresh("__res_v", ok_ty, span);
                 let arms = vec![
                     (P::Ctor(res_id, 0, vec![P::Bind(v)]), self.mk(K::Local(v), ok_ty, span)),
@@ -990,6 +993,7 @@ impl<'a> Lowerer<'a> {
                     return err(span, "`fold` takes two arguments: `(init, fn(acc, x) { ... })`");
                 };
                 let init_ir = self.expr(b, &init_arg.value, None)?;
+                self.forbid_opaque_expr(b, &init_ir, "`fold`")?;
                 let acc_ty = self.sibling_ty(init_ir.ty);
                 let init_ir = self.coerce_expr(b, init_ir, acc_ty);
                 let (f_val, _) =

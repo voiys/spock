@@ -639,3 +639,246 @@ fn spec_fn_isolation_propagates_through_constants_holding_closures_and_fn_refs()
     let prog = spock_types::lower(&file, "test.spock", None).expect("clean const allowed");
     prog.validate().expect("validates");
 }
+
+#[test]
+fn any_trait_closes_let_block_container_alias_pattern_and_call_bypasses() {
+    let base = r#"
+        trait Boxed {
+            action init() -> Self;
+            fn val(&self) -> 0..=3;
+            action bump(self) -> (Self, Bool);
+        }
+        struct Secret { hidden: 0..=3 }
+        impl Boxed for Secret {
+            action init() -> Self { Secret { hidden: 0 } }
+            fn val(&self) -> 0..=3 { self.hidden }
+            action bump(self) -> (Self, Bool) {
+                (Secret { hidden: (self.hidden + 1) % 4 }, true)
+            }
+        }
+        type Wrap = | W(Secret) | WNamed { x: Secret };
+        fn leak(s: Secret) -> 0..=3 { s.hidden }
+        fn id<T>(x: T) -> T { x }
+        fn peek_box(b: any Boxed) -> 0..=3 { b.val() }
+        struct State { b: any Boxed, out: 0..=3 }
+    "#;
+
+    let wrap_next = |next_body: &str| {
+        format!(
+            "{base}
+             impl State {{
+                 action init() -> State {{ let b = Boxed::init(); State {{ b, out: 0 }} }}
+                 action next(self) -> State {{ {next_body} }}
+             }}
+             model m {{ init = State::init; next = State::next; }}"
+        )
+    };
+
+    // 1. Let-block opacity, linearity, commit-rule, and struct-update bypasses.
+    let e = err(&wrap_next("let _ = ({ let _ = 0; self.b }).hidden; self"), None);
+    assert!(e.contains("is opaque"), "let-block field read: {e}");
+
+    let e = err(
+        &wrap_next(
+            "let (b1, _) = ({ let _ = 0; self.b }).bump();
+             let (b2, _) = ({ let _ = 0; self.b }).bump();
+             let _ = b1;
+             State { b: b2, out: 0 }",
+        ),
+        None,
+    );
+    assert!(e.contains("use of moved value"), "let-block double move: {e}");
+
+    let e = err(
+        &wrap_next(
+            "let (b1, ok) = ({ let _ = 0; self.b }).bump();
+             require ok;
+             State { b: b1, out: 0 }",
+        ),
+        None,
+    );
+    assert!(e.contains("cannot guard with `require`"), "let-block commit rule: {e}");
+
+    let e = err(
+        &wrap_next(
+            "let (b1, _) = ({ let _ = 0; self }).b.bump();
+             let (b2, _) = ({ let _ = 0; self }).b.bump();
+             let _ = b1;
+             State { b: b2, out: 0 }",
+        ),
+        None,
+    );
+    assert!(e.contains("use of moved value"), "let-block carrier double move: {e}");
+
+    let e = err(&wrap_next("let _ = Secret { ..self.b, hidden: 1 }; self"), None);
+    assert!(e.contains("is opaque"), "struct update on opaque base: {e}");
+
+    // 2. Expression-level containers, variant payloads, map probes, closures, and HOFs.
+    for (label, body, needle) in [
+        ("Some(self.b)", "let _ = Some(self.b); self", "cannot appear inside"),
+        ("positional variant", "let _ = W(self.b); self", "cannot appear inside"),
+        ("named variant", "let _ = WNamed { x: self.b }; self", "cannot appear inside"),
+        ("set literal", "let _ = {self.b}; self", "cannot appear inside"),
+        ("seq literal", "let _ = [self.b]; self", "cannot appear inside"),
+        ("map value", "let _ = {0 -> self.b}; self", "cannot appear inside"),
+        ("map key", "let _ = {self.b -> 0}; self", "cannot appear inside"),
+        ("set comprehension", "let _ = {self.b for x in {0}}; self", "cannot appear inside"),
+        ("map comprehension", "let _ = {x -> self.b for x in {0}}; self", "cannot appear inside"),
+        ("typed seq push", "let _ = [Secret { hidden: 0 }].push(self.b); self", "cannot appear inside"),
+        ("seq update", "let _ = [Secret { hidden: 0 }].update(0, self.b); self", "cannot appear inside"),
+        ("map update", "let _ = {0 -> Secret { hidden: 0 }}.update(1, self.b); self", "cannot appear inside"),
+        ("set membership oracle", "let _ = self.b in {Secret { hidden: 0 }}; self", "cannot be compared"),
+        ("map index oracle", "let _ = {Secret { hidden: 0 } -> 1}[self.b]; self", "cannot appear inside"),
+        ("map contains_key oracle", "let _ = {Secret { hidden: 0 } -> 1}.contains_key(self.b); self", "cannot appear inside"),
+        ("seq fold", "let _ = [1].fold(self.b, fn(acc, _) { acc }); self", "cannot appear inside"),
+        ("option map", "let _ = Some(0).map(fn(_) { self.b }); self", "cannot appear inside"),
+        ("closure capture read", "let b = self.b; let f = fn() { b.hidden }; let _ = f(); State { b, out: 0 }", "is opaque"),
+        ("closure return", "let f = fn() { self.b }; let _ = f(); self", "cannot appear inside"),
+    ] {
+        let e = err(&wrap_next(body), None);
+        assert!(e.contains(needle), "{label}: {e}");
+    }
+
+    // 3. Pattern destructuring, mixed branches, and call boundaries.
+    for (label, body, needle) in [
+        ("let struct destructure opaque", "let Secret { hidden } = self.b; State { ..self, out: hidden }", "cannot be destructured"),
+        ("let struct destructure carrier", "let State { b, .. } = self; let h = b.hidden; State { b, out: h }", "is opaque"),
+        ("match destructure opaque", "let h = match self.b { Secret { hidden } => hidden }; State { ..self, out: h }", "cannot be destructured"),
+        ("match destructure carrier", "let h = match self { State { b, .. } => b.hidden }; State { ..self, out: h }", "is opaque"),
+        ("if mixed opaque/concrete", "let _ = if true { self.b } else { Secret { hidden: 0 } }; self", "disagree on `any Trait` opacity"),
+        ("if mixed concrete/opaque", "let _ = if true { Secret { hidden: 0 } } else { self.b }; self", "disagree on `any Trait` opacity"),
+        ("call concrete fn", "let h = leak(self.b); State { ..self, out: h }", "found opaque"),
+        ("call generic id", "let h = id(self.b).hidden; State { ..self, out: h }", "found opaque"),
+        ("call generic id explicit", "let h = id::<Secret>(self.b).hidden; State { ..self, out: h }", "found opaque"),
+    ] {
+        let e = err(&wrap_next(body), None);
+        assert!(e.contains(needle), "{label}: {e}");
+    }
+
+    // 4. Function return opacity checks (unwrap / forge).
+    let unwrap_fn = format!(
+        "{base}
+         fn unwrap(b: any Boxed) -> Secret {{ b }}
+         impl State {{
+             action init() -> State {{ let b = Boxed::init(); State {{ b, out: 0 }} }}
+             action next(self) -> State {{ self }}
+         }}
+         model m {{ init = State::init; next = State::next; }}"
+    );
+    let e = err(&unwrap_fn, None);
+    assert!(e.contains("found opaque"), "unwrap fn: {e}");
+
+    let forge_fn = format!(
+        "{base}
+         fn forge() -> any Boxed {{ Secret {{ hidden: 0 }} }}
+         impl State {{
+             action init() -> State {{ let b = Boxed::init(); State {{ b, out: 0 }} }}
+             action next(self) -> State {{ self }}
+         }}
+         model m {{ init = State::init; next = State::next; }}"
+    );
+    let e = err(&forge_fn, None);
+    assert!(e.contains("found concrete"), "forge fn: {e}");
+
+    let empty_push_fn = format!(
+        "{base}
+         fn push_empty(s: State) -> Seq<Secret> {{ [].push(s.b) }}
+         impl State {{
+             action init() -> State {{ let b = Boxed::init(); State {{ b, out: 0 }} }}
+             action next(self) -> State {{ self }}
+         }}
+         model m {{ init = State::init; next = State::next; }}"
+    );
+    let e = err(&empty_push_fn, None);
+    assert!(e.contains("cannot appear inside"), "empty seq push in fn: {e}");
+
+    // 5. Type alias `type BoxAlias = any Boxed;` rejected in containers and enforced in struct fields.
+    let alias_base = r#"
+        trait Boxed {
+            action init() -> Self;
+            fn val(&self) -> 0..=3;
+            action bump(self) -> (Self, Bool);
+        }
+        struct Secret { hidden: 0..=3 }
+        impl Boxed for Secret {
+            action init() -> Self { Secret { hidden: 0 } }
+            fn val(&self) -> 0..=3 { self.hidden }
+            action bump(self) -> (Self, Bool) {
+                (Secret { hidden: (self.hidden + 1) % 4 }, true)
+            }
+        }
+        type BoxAlias = any Boxed;
+        type GenericWrap<T> = | GW(T);
+    "#;
+    for (label, field_ty) in [
+        ("Set<BoxAlias>", "Set<BoxAlias>"),
+        ("Option<BoxAlias>", "Option<BoxAlias>"),
+        ("(BoxAlias, Int)", "(BoxAlias, Int)"),
+        ("GenericWrap<BoxAlias>", "GenericWrap<BoxAlias>"),
+    ] {
+        let src = format!(
+            "{alias_base}
+             struct Bad {{ f: {field_ty} }}
+             impl Bad {{
+                 action init() -> Bad {{ Bad {{ f: {{}} }} }}
+                 action next(self) -> Bad {{ self }}
+             }}
+             model m {{ init = Bad::init; next = Bad::next; }}"
+        );
+        let e = err(&src, None);
+        assert!(e.contains("cannot appear inside"), "{label}: {e}");
+    }
+
+    let alias_opaque_read = format!(
+        "{alias_base}
+         struct State {{ b: BoxAlias, out: 0..=3 }}
+         impl State {{
+             action init() -> State {{ let b = Boxed::init(); State {{ b, out: 0 }} }}
+             action next(self) -> State {{ let h = self.b.hidden; State {{ ..self, out: h }} }}
+         }}
+         model m {{ init = State::init; next = State::next; }}"
+    );
+    let e = err(&alias_opaque_read, None);
+    assert!(e.contains("is opaque"), "alias field read: {e}");
+
+    let alias_double_move = format!(
+        "{alias_base}
+         struct State {{ b: BoxAlias, out: 0..=3 }}
+         impl State {{
+             action init() -> State {{ let b = Boxed::init(); State {{ b, out: 0 }} }}
+             action next(self) -> State {{
+                 let (b1, _) = self.b.bump();
+                 let (b2, _) = self.b.bump();
+                 let _ = b1;
+                 State {{ b: b2, out: 0 }}
+             }}
+         }}
+         model m {{ init = State::init; next = State::next; }}"
+    );
+    let e = err(&alias_double_move, None);
+    assert!(e.contains("use of moved value"), "alias double move: {e}");
+
+    // 6. Controls: valid `BoxAlias` usage + valid `peek_box(self.b)` helper pass cleanly.
+    let alias_ok = format!(
+        "{alias_base}
+         fn peek_alias(b: BoxAlias) -> 0..=3 {{ b.val() }}
+         struct State {{ b: BoxAlias, out: 0..=3 }}
+         impl State {{
+             action init() -> State {{ let b = Boxed::init(); State {{ b, out: 0 }} }}
+             action next(self) -> State {{
+                 let v = peek_alias(self.b);
+                 let (b, _) = self.b.bump();
+                 State {{ b, out: v }}
+             }}
+         }}
+         model m {{ init = State::init; next = State::next; }}"
+    );
+    let file = spock_syntax::parse(&alias_ok).expect("parses");
+    let prog = spock_types::lower(&file, "test.spock", None).expect("valid BoxAlias allowed");
+    prog.validate().expect("validates");
+
+    let helper_ok = wrap_next("let v = peek_box(self.b); let (b, _) = self.b.bump(); State { b, out: v }");
+    let file = spock_syntax::parse(&helper_ok).expect("parses");
+    let prog = spock_types::lower(&file, "test.spock", None).expect("valid peek_box allowed");
+    prog.validate().expect("validates");
+}
