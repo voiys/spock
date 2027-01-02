@@ -661,6 +661,7 @@ pub(crate) fn compile(
         false,
         false,
         None,
+        false,
     )
     .map(|(compiled, _)| compiled)
 }
@@ -685,6 +686,7 @@ pub(crate) fn compile_trace_action(
         false,
         false,
         Some(action),
+        false,
     )?;
     Ok((compiled, entry.expect("requested an action entry")))
 }
@@ -709,6 +711,7 @@ pub(crate) fn compile_with_extra(
         false,
         false,
         None,
+        false,
     )
     .map(|(compiled, _)| compiled)
 }
@@ -724,8 +727,44 @@ pub(crate) fn compile_with_options(
     arms: bool,
     tiered: bool,
 ) -> R<Compiled> {
-    compile_with_options_extra(program, initial, live, &[], heap, backend, por, arms, tiered, None)
-        .map(|(compiled, _)| compiled)
+    compile_with_options_extra(
+        program,
+        initial,
+        live,
+        &[],
+        heap,
+        backend,
+        por,
+        arms,
+        tiered,
+        None,
+        false,
+    )
+    .map(|(compiled, _)| compiled)
+}
+
+/// Compiles `program` for exact [`crate::explore_graph`], keeping range-keyed map fields
+/// unslotted so out-of-range keys are preserved across violations.
+pub(crate) fn compile_for_graph(
+    program: &Program,
+    heap: &mut Heap,
+    backend: Backend,
+    tiered: bool,
+) -> R<Compiled> {
+    compile_with_options_extra(
+        program,
+        &[],
+        &[],
+        &[],
+        heap,
+        backend,
+        false,
+        false,
+        tiered,
+        None,
+        true,
+    )
+    .map(|(compiled, _)| compiled)
 }
 
 /// A large initial Cartesian product can finish most of the search before
@@ -784,6 +823,7 @@ fn compile_with_options_extra(
     arms: bool,
     tiered: bool,
     trace_action: Option<ActionId>,
+    for_graph: bool,
 ) -> R<(Compiled, Option<Param>)> {
     let model = &program.model;
     for def in &program.types {
@@ -818,7 +858,11 @@ fn compile_with_options_extra(
                 .then(|| crate::rt::set_len(c.heap.store, w))
         })
         .collect();
-    c.code.layout = Layout::new(program, c.heap, &c.consts);
+    c.code.layout = if for_graph {
+        Layout::for_graph(program, c.heap, &c.consts)
+    } else {
+        Layout::new(program, c.heap, &c.consts)
+    };
     let types = TypeChecks::new(program, &c.code.layout, |bound| {
         int_of(c.heap.store, c.consts[bound.index()])
     });

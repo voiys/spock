@@ -1383,4 +1383,23 @@ theorem repProjectAB_collision_witness :
     repRenderPredicate fmtA fmtB tAB 2 = some "x == 30" := by
   decide
 
+/-- **Lossy Slotted-Map Encoding Soundness Witness (`lossy_encoding_merges_distinct_states_witness`, T17):**
+    When a range-keyed map state `(inRange, overflow)` is projected onto only its in-range
+    slots (`lossyKey`), an out-of-range overflow state `((10, 20), some (2, 99))` collides
+    with the in-range initial state `((10, 20), none)` (both receive ID `0`), erasing the
+    overflow state and hiding its `TypeOK` / invariant violation. Faithful whole-map encoding
+    (`faithfulKey`) assigns distinct IDs `0 ≠ 1`. -/
+theorem lossy_encoding_merges_distinct_states_witness :
+    let s0 : List Nat := [10, 20, 0]
+    let s1 : List Nat := [10, 20, 99]
+    let lossyKey : List Nat → List Nat := fun st => st.take 2
+    let faithfulKey : List Nat → List Nat := fun st => st
+    let hash : List Nat → Nat := fun _ => 0
+    let (cL1, idL0) := compactInternOne 2 lossyKey hash CompactArena.empty s0
+    let (_, idL1) := compactInternOne 2 lossyKey hash cL1 s1
+    let (cF1, idF0) := compactInternOne 3 faithfulKey hash CompactArena.empty s0
+    let (_, idF1) := compactInternOne 3 faithfulKey hash cF1 s1
+    idL0 = 0 ∧ idL1 = 0 ∧ idF0 = 0 ∧ idF1 = 1 ∧ idF0 ≠ idF1 := by
+  decide
+
 end TypedTLA

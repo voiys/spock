@@ -119,6 +119,7 @@ fn assert_graphs_equal(a: &ExploredGraph, b: &ExploredGraph) {
     assert_eq!(a.stopped_reason, b.stopped_reason);
     assert_eq!(a.assumptions_failed, b.assumptions_failed);
     assert_eq!(a.invariant_violations, b.invariant_violations);
+    assert_eq!(a.type_checks, b.type_checks);
     assert_eq!(a.type_violations, b.type_violations);
     assert_eq!(a.step_property_violations, b.step_property_violations);
     assert_eq!(a.state_depth, b.state_depth);
@@ -1717,5 +1718,100 @@ fn parallel_randomized_differential_pbt_36_specs() {
                 (a, b) => panic!("case {case}: backend mismatch: {a:?} vs {b:?}"),
             }
         }
+    }
+}
+
+#[test]
+fn range_keyed_map_overflow_preserved_across_dedup_decode_and_checks() {
+    // Regression for T17: `Map<0..=1, Int>` updated with out-of-range key `2` must not
+    // collide with the in-range map, must record the type violation, preserve key `2 -> 99`
+    // in decoding / invariants / step properties / subsequent steps, and stay unslotted only
+    // for range-bearing key domains (keeping `Map<Proc, Int>` slotted).
+    let src = r#"
+        type Proc;
+        struct State {
+            m: Map<0..=1, Int>,
+            pm: Map<Proc, Int>,
+            extra: 0..=1,
+            step: Int,
+        }
+        impl State {
+            action init() -> State {
+                State { m: {0 -> 10, 1 -> 20}, pm: {p -> 1 for p: Proc}, extra: 0, step: 0 }
+            }
+            action next(self) -> State {
+                require self.step < 2;
+                if self.step == 0 {
+                    Self { ..self, m: self.m.update(2, 99), extra: 5, step: 1 }
+                } else {
+                    Self { ..self, step: 2 }
+                }
+            }
+            fn no_key_2(self) -> Bool { !(2 in self.m.keys()) }
+            fn step_no_key_2(self, next: State) -> Bool { !(2 in next.m.keys()) }
+        }
+        model m {
+            type Proc = {p1, p2};
+            init = State::init;
+            next = State::next;
+            invariants = [State::no_key_2];
+            step_properties = [State::step_no_key_2];
+            deadlock = false;
+        }
+    "#;
+    let prog = load(src, "m");
+    for backend in [Backend::MachineCode, Backend::Vm] {
+        let g = assert_workers_parity(
+            &prog,
+            &GraphOptions { backend, ..GraphOptions::default() },
+        )
+        .expect("explore_graph");
+        // `m` (1 slot) + `pm` (2 slotted keys) + `extra` (1) + `step` (1) = 5 slots.
+        assert_eq!(g.word_width(), 5, "{backend:?}: non-range Map<Proc, Int> should stay slotted");
+        assert_eq!(g.state_count(), 3, "{backend:?}: overflow state must not collapse onto init");
+        assert_eq!(g.type_checks, vec!["State.m: Map<0..=1, Int>", "State.extra: 0..=1"]);
+        // Both range violations on state 1 must be recorded (no field-order masking).
+        assert_eq!(g.type_violations.get("State.m: Map<0..=1, Int>"), Some(&1));
+        assert_eq!(g.type_violations.get("State.extra: 0..=1"), Some(&1));
+        assert_eq!(g.invariant_violations.get("State::no_key_2"), Some(&1));
+        assert_eq!(g.step_property_violations.get("State::step_no_key_2"), Some(&(0, 1)));
+        // Decoded states 1 and 2 must retain key `2 -> 99` verbatim.
+        for u in [1usize, 2] {
+            match &g.decode_state(u)[0] {
+                Value::Map(entries) => assert!(
+                    entries.contains(&(Value::Int(2), Value::Int(99))),
+                    "{backend:?}: state {u} lost overflow key: {entries:?}"
+                ),
+                other => panic!("{backend:?}: expected Value::Map, got {other:?}"),
+            }
+        }
+    }
+
+    // Tuple range key `Map<(0..=1, Proc), Int>` must also remain unslotted and preserve overflow.
+    let tuple_src = r#"
+        type Proc = P1 | P2;
+        struct State { m: Map<(0..=1, Proc), Int> }
+        impl State {
+            action init() -> State { State { m: {(0, P1) -> 1} } }
+            action next(self) -> State {
+                require !((2, P1) in self.m.keys());
+                State { m: self.m.update((2, P1), 7) }
+            }
+        }
+        model m { init = State::init; next = State::next; deadlock = false; }
+    "#;
+    let tuple_prog = load(tuple_src, "m");
+    let tg = assert_workers_parity(&tuple_prog, &GraphOptions::default()).expect("tuple graph");
+    assert_eq!(tg.state_count(), 2);
+    assert_eq!(tg.type_violations.get("State.m: Map<(0..=1, Proc), Int>"), Some(&1));
+    match &tg.decode_state(1)[0] {
+        Value::Map(entries) => assert!(
+            entries.iter().any(|(k, v)| matches!(
+                k,
+                Value::Tuple(xs) if matches!(xs.as_slice(), [Value::Int(2), Value::Ctor(_, 0, _)])
+            ) && *v == Value::Int(7)),
+            "tuple overflow key lost: {entries:?}"
+        ),
+        other => panic!("expected Value::Map, got {other:?}"),
     }
 }

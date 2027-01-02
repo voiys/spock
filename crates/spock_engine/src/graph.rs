@@ -27,7 +27,7 @@ use crate::{
     Backend,
     clock::Instant,
     code::{Code, Compiled, Fields},
-    compile::compile_with_options,
+    compile::compile_for_graph,
     hash,
     layout::Layout,
     report::decode_field_with_types,
@@ -126,6 +126,8 @@ pub struct ExploredGraph {
     pub assumptions_failed: Vec<String>,
     /// First violating state index per failed invariant name.
     pub invariant_violations: BTreeMap<String, u32>,
+    /// Names of all declared range/type checks evaluated on states, in declaration order.
+    pub type_checks: Vec<String>,
     /// First violating state index per failed range/type check name.
     pub type_violations: BTreeMap<String, u32>,
     /// First violating `(from_idx, to_idx)` edge per failed step property name.
@@ -196,6 +198,7 @@ impl ExploredGraph {
             stopped_reason: None,
             assumptions_failed: Vec::new(),
             invariant_violations: BTreeMap::new(),
+            type_checks: Vec::new(),
             type_violations: BTreeMap::new(),
             step_property_violations: BTreeMap::new(),
         }
@@ -448,23 +451,16 @@ const LEVEL_ID_MASK: u64 = (1u64 << LEVEL_TAG_SHIFT) - 1;
 
 const ACTION_NONE: u32 = 0x3FFF_FFFF;
 const ACTION_MASK: u32 = 0x3FFF_FFFF;
-const ACTION_OVERFLOW_BIT: u32 = 1u32 << 31;
 
 #[inline]
-fn pack_action(action: Option<ActionId>, had_overflow: bool) -> u32 {
-    let base = action.map_or(ACTION_NONE, |a| a.0 & ACTION_MASK);
-    if had_overflow { base | ACTION_OVERFLOW_BIT } else { base }
+fn pack_action(action: Option<ActionId>) -> u32 {
+    action.map_or(ACTION_NONE, |a| a.0 & ACTION_MASK)
 }
 
 #[inline]
 fn unpack_action(packed: u32) -> Option<ActionId> {
     let base = packed & ACTION_MASK;
     if base == ACTION_NONE { None } else { Some(ActionId(base)) }
-}
-
-#[inline]
-fn action_had_overflow(packed: u32) -> bool {
-    (packed & ACTION_OVERFLOW_BIT) != 0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -730,11 +726,6 @@ impl LevelTable {
     }
 
     #[inline]
-    fn had_overflow(&self, id: LevelId) -> bool {
-        action_had_overflow(self.entry_packed_action(id))
-    }
-
-    #[inline]
     fn mark(&self, id: LevelId) -> u64 {
         let (chunk, offset) = self.chunk_and_offset(id);
         chunk.marks[offset].load(Ordering::Acquire)
@@ -943,9 +934,8 @@ struct KeptEntry {
     action: Option<ActionId>,
     /// Populated only when `keyed` (explicit `symmetry` or `view`).
     words: Vec<Word>,
-    /// Populated only when `recheck_type` is true.
-    type_fail: Option<String>,
-    recheck_type: bool,
+    /// Populated only when `keyed` (explicit `symmetry` or `view`).
+    type_fails: Vec<String>,
 }
 
 #[derive(Default)]
@@ -1309,7 +1299,10 @@ fn expand_level_worker<'s, H: Fn(&[Word]) -> u64 + Sync>(
                 let succ_idx = raw_succs;
                 raw_succs += 1;
 
-                if !in_model(compiled, checks, heap, Some(cur), succ, emit.overflow)? {
+                if emit.overflow.is_some() {
+                    return Err(Error::new("unexpected slotted-map overflow in graph exploration"));
+                }
+                if !in_model(compiled, checks, heap, Some(cur), succ)? {
                     return Ok(true);
                 }
 
@@ -1329,7 +1322,7 @@ fn expand_level_worker<'s, H: Fn(&[Word]) -> u64 + Sync>(
                     let pos = (u64::from(u) << 32) | u64::from(succ_idx_u32);
                     let action =
                         compiled.code.sites.get(emit.site as usize).map(|s| ActionId(s.action));
-                    let packed_action = pack_action(action, emit.overflow.is_some());
+                    let packed_action = pack_action(action);
 
                     let inserted = loop {
                         match writer.try_insert(succ, key, h, pos, packed_action) {
@@ -1374,13 +1367,9 @@ fn expand_level_worker<'s, H: Fn(&[Word]) -> u64 + Sync>(
                                 }
                             }
 
-                            let type_fail = match emit.overflow {
-                                Some(ov) => compiled.types.overflowing(heap.store, succ, ov),
-                                None => compiled.types.failing(heap.store, succ, None),
-                            };
-                            if let Some(name) = type_fail {
+                            compiled.types.for_each_failing(heap.store, succ, |name| {
                                 out.type_fails.push((id.index() as u32, name.to_owned()));
-                            }
+                            });
                             for (inv_idx, inv) in compiled.invariants.iter().enumerate() {
                                 if prior_inv_violated[inv_idx] {
                                     continue;
@@ -1406,30 +1395,18 @@ fn expand_level_worker<'s, H: Fn(&[Word]) -> u64 + Sync>(
                         }
                         Err(id) => {
                             if task.level_table.lower_mark(id, pos) {
-                                let recheck_type = seen.keyed
-                                    || emit.overflow.is_some()
-                                    || task.level_table.had_overflow(id);
-                                let type_fail = if recheck_type {
-                                    match emit.overflow {
-                                        Some(ov) => compiled
-                                            .types
-                                            .overflowing(heap.store, succ, ov)
-                                            .map(str::to_owned),
-                                        None => compiled
-                                            .types
-                                            .failing(heap.store, succ, None)
-                                            .map(str::to_owned),
-                                    }
-                                } else {
-                                    None
-                                };
+                                let mut type_fails = Vec::new();
+                                if seen.keyed {
+                                    compiled.types.for_each_failing(heap.store, succ, |name| {
+                                        type_fails.push(name.to_owned());
+                                    });
+                                }
                                 out.kept.push(KeptEntry {
                                     id,
                                     pos,
                                     action,
                                     words: if seen.keyed { succ.to_vec() } else { Vec::new() },
-                                    type_fail,
-                                    recheck_type,
+                                    type_fails,
                                 });
                             }
                             EdgeTarget::level(id)
@@ -1500,7 +1477,7 @@ fn expand_level_worker<'s, H: Fn(&[Word]) -> u64 + Sync>(
 }
 
 /// Checks state constraints on `succ` and, when `cur` is provided, step constraints on
-/// `(cur, succ)`, forwarding overflow overrides when present.
+/// `(cur, succ)`.
 #[inline]
 fn in_model<'s>(
     compiled: &Compiled,
@@ -1508,34 +1485,20 @@ fn in_model<'s>(
     heap: &mut Heap<'s>,
     cur: Option<&[Word]>,
     succ: &[Word],
-    overflow: Option<&[Option<Word>]>,
 ) -> Result<bool, Error> {
     if compiled.constraints.is_empty() && (cur.is_none() || compiled.step_constraints.is_empty()) {
         return Ok(true);
     }
-    let state_ok = match overflow {
-        Some(ov) => checks
-            .with_overflow(crate::code::Src::Cur, ov, |vm| {
-                failing(vm, heap, &compiled.constraints, succ, None, Fields::ALL)
-            })?
-            .is_none(),
-        None => failing(checks, heap, &compiled.constraints, succ, None, Fields::ALL)?.is_none(),
-    };
+    let state_ok =
+        failing(checks, heap, &compiled.constraints, succ, None, Fields::ALL)?.is_none();
     if !state_ok {
         return Ok(false);
     }
     let Some(cur) = cur else {
         return Ok(true);
     };
-    let step_ok = match overflow {
-        Some(ov) => checks
-            .with_overflow(crate::code::Src::Next, ov, |vm| {
-                failing(vm, heap, &compiled.step_constraints, cur, Some(succ), Fields::ALL)
-            })?
-            .is_none(),
-        None => failing(checks, heap, &compiled.step_constraints, cur, Some(succ), Fields::ALL)?
-            .is_none(),
-    };
+    let step_ok =
+        failing(checks, heap, &compiled.step_constraints, cur, Some(succ), Fields::ALL)?.is_none();
     Ok(step_ok)
 }
 
@@ -1570,19 +1533,14 @@ fn check_state_props<'s>(
     compiled: &Compiled,
     idx: u32,
     words: &[Word],
-    overflow: Option<&[Option<Word>]>,
     checks: &mut Vm<'_, 's>,
     heap: &mut Heap<'s>,
     type_violations: &mut BTreeMap<String, u32>,
     invariant_violations: &mut BTreeMap<String, u32>,
 ) -> Result<(), String> {
-    let type_fail = match overflow {
-        Some(ov) => compiled.types.overflowing(heap.store, words, ov),
-        None => compiled.types.failing(heap.store, words, None),
-    };
-    if let Some(name) = type_fail {
+    compiled.types.for_each_failing(heap.store, words, |name| {
         type_violations.entry(name.to_owned()).or_insert(idx);
-    }
+    });
     for inv in &compiled.invariants {
         if invariant_violations.contains_key(&inv.name) {
             continue;
@@ -1811,7 +1769,10 @@ fn expand_single_parent<'s>(
         raw_succs += 1;
         st.generated += 1;
 
-        if !in_model(compiled, checks, heap, Some(cur), succ, emit.overflow)? {
+        if emit.overflow.is_some() {
+            return Err(Error::new("unexpected slotted-map overflow in graph exploration"));
+        }
+        if !in_model(compiled, checks, heap, Some(cur), succ)? {
             return Ok(true);
         }
 
@@ -1840,7 +1801,6 @@ fn expand_single_parent<'s>(
                 compiled,
                 idx,
                 succ,
-                emit.overflow,
                 checks,
                 heap,
                 &mut st.type_violations,
@@ -2030,13 +1990,11 @@ fn commit_parallel_level<'s>(
             break;
         }
         kept_actions.insert(entry.id, entry.action);
-        if entry.recheck_type {
+        if st.seen.keyed {
             replaced_type_ids.insert(entry.id);
-            if let Some(name) = entry.type_fail {
+            for name in entry.type_fails {
                 override_type_fails.push((entry.id, name));
             }
-        }
-        if st.seen.keyed {
             replaced_inv_ids.insert(entry.id);
             match eval_level_invariants(compiled, prior_inv_violated, &entry.words, checks, heap) {
                 Ok(fails) => {
@@ -2079,9 +2037,9 @@ fn commit_parallel_level<'s>(
                     .get(&id)
                     .map(Vec::as_slice)
                     .unwrap_or_else(|| level_table.state_slice(id));
-                if let Some(name) = compiled.types.failing(heap.store, words, None) {
+                compiled.types.for_each_failing(heap.store, words, |name| {
                     override_type_fails.push((id, name.to_owned()));
-                }
+                });
             }
             if !replaced_inv_ids.contains(&id) {
                 replaced_inv_ids.insert(id);
@@ -2372,15 +2330,11 @@ fn explore_here_with_hash_stats(
     store.set_single_threaded(true);
     let mut heap = Heap::new(store.writer(0));
 
-    let mut compiled = compile_with_options(
+    let mut compiled = compile_for_graph(
         program,
-        &[],
-        &[],
         &mut heap,
         options.backend,
-        false, // POR disabled (exact)
-        false, // arm tracking disabled
-        true,  // tiered VM -> Cranelift JIT when hot
+        true, // tiered VM -> Cranelift JIT when hot
     )
     .map_err(|e| e.message)?;
 
@@ -2453,7 +2407,10 @@ fn explore_here_with_hash_stats(
             st.truncate("max_depth (0)".to_owned());
             return Ok(false);
         }
-        if !in_model(&compiled, &mut checks, heap, None, state, emit.overflow)? {
+        if emit.overflow.is_some() {
+            return Err(Error::new("unexpected slotted-map overflow in graph exploration"));
+        }
+        if !in_model(&compiled, &mut checks, heap, None, state)? {
             return Ok(true);
         }
         let key =
@@ -2475,7 +2432,6 @@ fn explore_here_with_hash_stats(
                 &compiled,
                 idx,
                 state,
-                emit.overflow,
                 &mut checks,
                 heap,
                 &mut st.type_violations,
@@ -2718,6 +2674,7 @@ fn explore_here_with_hash_stats(
     drop(checks);
     drop(heap);
 
+    let type_checks = compiled.types.names();
     let promoted = compiled.code.native.get().is_some();
     let mut layout = match Arc::try_unwrap(compiled.code) {
         Ok(code) => code.layout,
@@ -2766,6 +2723,7 @@ fn explore_here_with_hash_stats(
             stopped_reason: st.stopped_reason,
             assumptions_failed: st.assumptions_failed,
             invariant_violations: st.invariant_violations,
+            type_checks,
             type_violations: st.type_violations,
             step_property_violations: st.step_property_violations,
         },
@@ -2867,6 +2825,7 @@ mod tests {
         assert_eq!(a.stopped_reason, b.stopped_reason, "stopped_reason differs");
         assert_eq!(a.assumptions_failed, b.assumptions_failed, "assumptions_failed differ");
         assert_eq!(a.invariant_violations, b.invariant_violations, "invariant_violations differ");
+        assert_eq!(a.type_checks, b.type_checks, "type_checks differ");
         assert_eq!(a.type_violations, b.type_violations, "type_violations differ");
         assert_eq!(
             a.step_property_violations, b.step_property_violations,
@@ -3041,6 +3000,7 @@ model m {
         assert_eq!(a.stopped_reason, b.stopped_reason);
         assert_eq!(a.assumptions_failed, b.assumptions_failed);
         assert_eq!(a.invariant_violations, b.invariant_violations);
+        assert_eq!(a.type_checks, b.type_checks);
         assert_eq!(a.type_violations, b.type_violations);
         assert_eq!(a.step_property_violations, b.step_property_violations);
         for u in 0..a.state_count() {
@@ -3379,9 +3339,9 @@ model m { init = State::init; next = State::next; }
         let mut writer = table.writer(0);
         writer.len = MAX_LEVEL_CHUNKS * LEVEL_CHUNK_LEN;
         let state = [Word::int(7)];
-        assert!(!writer.stage(&state, &state, 0x1234, 0, pack_action(None, false)));
+        assert!(!writer.stage(&state, &state, 0x1234, 0, pack_action(None)));
         assert!(matches!(
-            writer.try_insert(&state, &state, 0x1234, 0, pack_action(None, false)),
+            writer.try_insert(&state, &state, 0x1234, 0, pack_action(None)),
             LevelInsert::Full
         ));
     }
@@ -3422,17 +3382,8 @@ model m { init = State::init; next = State::next; }
         store.set_single_threaded(true);
         let mut heap = Heap::new(store.writer(0));
 
-        let compiled = compile_with_options(
-            &prog,
-            &[],
-            &[],
-            &mut heap,
-            Backend::default(),
-            false,
-            false,
-            false,
-        )
-        .expect("compile");
+        let compiled = compile_for_graph(&prog, &mut heap, Backend::default(), false)
+            .expect("compile");
 
         // Switch coordinator writer + store into shared mode, then intern enough entries to
         // trigger `grow_live` and leave retired tables behind.

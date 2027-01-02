@@ -72,11 +72,23 @@ pub(crate) struct Layout {
 impl Layout {
     /// The layout of `program`'s state, with `consts` the constants' values.
     pub(crate) fn new(program: &Program, heap: &mut Heap, consts: &[Word]) -> Layout {
+        Self::build(program, heap, consts, true)
+    }
+
+    /// Layout for [`crate::explore_graph`], which continues past type/range violations.
+    /// Maps whose key type contains a range stay unslotted (one whole-map word) so
+    /// out-of-range keys are preserved in state deduplication, decoding, and invariants,
+    /// while finite non-range maps (`Bool`, atoms, payloadless variants) stay slotted.
+    pub(crate) fn for_graph(program: &Program, heap: &mut Heap, consts: &[Word]) -> Layout {
+        Self::build(program, heap, consts, false)
+    }
+
+    fn build(program: &Program, heap: &mut Heap, consts: &[Word], slot_ranges: bool) -> Layout {
         let mut layout = Layout::default();
         for (i, field) in program.state_fields().iter().enumerate() {
             let slot = layout.slots as u32;
             let keys = match program.ty(field.ty) {
-                Type::Map(k, _) => domain(program, heap, consts, *k),
+                Type::Map(k, _) => domain(program, heap, consts, *k, slot_ranges),
                 _ => None,
             };
             match keys {
@@ -212,7 +224,13 @@ impl Index {
 /// The values of `ty`, if it is finite, has at most `MAX_KEYS` of them, and a value's word
 /// gives its index: a range, an atom type, a variant whose constructors have no payload,
 /// `Bool`, or a tuple of these.
-fn domain(program: &Program, heap: &mut Heap, consts: &[Word], ty: Ty) -> Option<Domain> {
+fn domain(
+    program: &Program,
+    heap: &mut Heap,
+    consts: &[Word],
+    ty: Ty,
+    slot_ranges: bool,
+) -> Option<Domain> {
     let named = |tag, ty: u32, n: usize, word: fn(u32, u32) -> Word| {
         (1..=MAX_KEYS).contains(&n).then(|| Domain {
             keys: (0..n as u32).map(|i| word(ty, i)).collect(),
@@ -221,6 +239,9 @@ fn domain(program: &Program, heap: &mut Heap, consts: &[Word], ty: Ty) -> Option
     };
     match program.ty(ty) {
         Type::Range { lo, hi } => {
+            if !slot_ranges {
+                return None;
+            }
             let store = heap.store;
             let (lo, hi) = (int_of(store, consts[lo.index()]), int_of(store, consts[hi.index()]));
             let n = hi.checked_sub(lo)?.checked_add(1)?;
@@ -239,8 +260,10 @@ fn domain(program: &Program, heap: &mut Heap, consts: &[Word], ty: Ty) -> Option
             _ => None,
         },
         Type::Tuple(items) => {
-            let parts: Vec<Domain> =
-                items.iter().map(|t| domain(program, heap, consts, *t)).collect::<Option<_>>()?;
+            let parts: Vec<Domain> = items
+                .iter()
+                .map(|t| domain(program, heap, consts, *t, slot_ranges))
+                .collect::<Option<_>>()?;
             let n = parts.iter().try_fold(1usize, |n, d| n.checked_mul(d.keys.len()))?;
             if !(1..=MAX_KEYS).contains(&n) {
                 return None;

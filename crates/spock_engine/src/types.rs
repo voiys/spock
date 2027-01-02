@@ -120,6 +120,25 @@ impl TypeChecks {
         }
     }
 
+    /// Names of all range-bearing state fields checked by this model, in declaration order.
+    pub(crate) fn names(&self) -> Vec<String> {
+        self.fields.iter().map(|(_, name, _)| name.clone()).collect()
+    }
+
+    /// Calls `on_fail` with the name of every field in `state` holding a value outside its type.
+    pub(crate) fn for_each_failing(
+        &self,
+        store: &Store,
+        state: &[Word],
+        mut on_fail: impl FnMut(&str),
+    ) {
+        for (_, name, check) in &self.fields {
+            if !self.passes(store, state, None, check) {
+                on_fail(name);
+            }
+        }
+    }
+
     /// The name of the first of `state`'s fields that holds a value outside its type. With a
     /// `parent`, a state the search explores and so within its types, a slot that holds the
     /// parent's word holds the parent's value, and isn't checked again.
