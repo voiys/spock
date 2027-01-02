@@ -745,8 +745,11 @@ pub(crate) struct Compiled {
     /// Checked in every initial state, after the invariants: the parts of temporal properties
     /// about the first state (TLC's implied inits).
     pub initial: Vec<Predicate>,
-    /// Checked on every step that changes the state.
+    /// Checked on every step that changes the state (short-circuiting entry for `spock check`).
     pub step_properties: Option<StepProperties>,
+    /// Individual step-property entries checked independently in `explore_graph` so an earlier
+    /// failing step property never masks later ones.
+    pub step_property_checks: Vec<Predicate>,
     /// A successor that fails one isn't reached.
     pub constraints: Vec<Predicate>,
     /// A step that fails one isn't taken.

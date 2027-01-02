@@ -912,7 +912,11 @@ fn compile_with_options_extra(
     let constraints = checks(&model.constraints, &[Src::Cur])?;
     let step_constraints = checks(&model.step_constraints, &[Src::Cur, Src::Next])?;
     let extra = checks(extra_fns, &[Src::Cur])?;
-    let step_properties = c.step_properties(&model.step_properties)?;
+    let (step_properties, step_property_checks) = if for_graph {
+        (None, checks(&model.step_properties, &[Src::Cur, Src::Next])?)
+    } else {
+        (c.step_properties(&model.step_properties)?, Vec::new())
+    };
     let terminal = model
         .terminal
         .map(|f| {
@@ -936,7 +940,15 @@ fn compile_with_options_extra(
     c.functions()?;
     c.code.resolve();
     // Every entry the search, the checks and the liveness check run.
-    let predicates = [&assumptions, &invariants, &initial, &constraints, &step_constraints, &extra];
+    let predicates = [
+        &assumptions,
+        &invariants,
+        &initial,
+        &constraints,
+        &step_constraints,
+        &step_property_checks,
+        &extra,
+    ];
     let entries = [init, next]
         .into_iter()
         .chain(
@@ -973,6 +985,7 @@ fn compile_with_options_extra(
         invariants,
         initial,
         step_properties,
+        step_property_checks,
         constraints,
         step_constraints,
         params,

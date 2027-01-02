@@ -1815,3 +1815,87 @@ fn range_keyed_map_overflow_preserved_across_dedup_decode_and_checks() {
         other => panic!("expected Value::Map, got {other:?}"),
     }
 }
+
+#[test]
+fn step_properties_are_checked_independently_without_order_masking() {
+    // Regression for T21: an earlier failing step property must never mask a later failing
+    // step property in `explore_graph`, reordering `step_properties` must produce identical
+    // violation maps, and same-level phantom errors on an already-falsified step property
+    // must preserve exact `workers = 1` parity across parallel workers and backends.
+    let make_spec = |order: &str| {
+        format!(
+            "struct State {{ x: Int }}
+            impl State {{
+                action init() -> State {{ State {{ x: 0 }} }}
+                action next(self) -> State {{
+                    require self.x < 1;
+                    State {{ x: self.x + 1 }}
+                }}
+                fn p1(self, next: State) -> Bool {{ next.x <= self.x }}
+                fn p2(self, next: State) -> Bool {{ next.x == 0 }}
+            }}
+            model m {{
+                init = State::init;
+                next = State::next;
+                step_properties = [{order}];
+                deadlock = false;
+            }}"
+        )
+    };
+    let prog_12 = load(&make_spec("State::p1, State::p2"), "m");
+    let prog_21 = load(&make_spec("State::p2, State::p1"), "m");
+    for backend in [Backend::MachineCode, Backend::Vm] {
+        let g12 = assert_workers_parity(
+            &prog_12,
+            &GraphOptions { backend, ..GraphOptions::default() },
+        )
+        .expect("p1, p2");
+        let g21 = assert_workers_parity(
+            &prog_21,
+            &GraphOptions { backend, ..GraphOptions::default() },
+        )
+        .expect("p2, p1");
+        assert_eq!(g12.step_property_violations.get("State::p1"), Some(&(0, 1)));
+        assert_eq!(g12.step_property_violations.get("State::p2"), Some(&(0, 1)));
+        assert_eq!(g12.step_property_violations, g21.step_property_violations);
+    }
+
+    // Parallel phantom error test: wide frontier (200 states) where parent 10 falsifies `sp_crash`
+    // and parent 180 would divide by zero in `sp_crash`. Sequential BFS skips `sp_crash` after
+    // parent 10, so parallel BFS must agree across 1, 2, 4, 8 workers and both backends.
+    let phantom = r#"
+        struct State { id: Int, done: Bool }
+        impl State {
+            action init() -> State {
+                any id in 0..200 { State { id, done: false } }
+            }
+            action next(self) -> State {
+                require !self.done;
+                Self { ..self, done: true }
+            }
+            fn sp_always_false(self, next: State) -> Bool { next.id < 0 }
+            fn sp_crash(self, next: State) -> Bool {
+                if self.id == 10 { false }
+                else if self.id == 180 { (1 / 0) == 0 }
+                else { true }
+            }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            step_properties = [State::sp_always_false, State::sp_crash];
+            deadlock = false;
+        }
+    "#;
+    let p_prog = load(phantom, "m");
+    for backend in [Backend::MachineCode, Backend::Vm] {
+        let g = assert_workers_parity(
+            &p_prog,
+            &GraphOptions { backend, ..GraphOptions::default() },
+        )
+        .expect("phantom error must be skipped after parent 10 falsifies sp_crash");
+        assert_eq!(g.step_property_violations.get("State::sp_always_false"), Some(&(0, 200)));
+        assert_eq!(g.step_property_violations.get("State::sp_crash"), Some(&(10, 210)));
+        assert!(g.stopped_reason.is_none());
+    }
+}

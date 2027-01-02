@@ -32,7 +32,7 @@ use crate::{
     layout::Layout,
     report::decode_field_with_types,
     rt::{Error, Heap},
-    search::{failing, failing_step},
+    search::failing,
     store::{
         FIRST_LOG2, Kind, REHASH_RUN, SESSION_FIRST_CHUNK, SESSION_LOG2, Store, StoreWriter,
         in_parallel, put_rehashed, try_zeroed_chunks, zeroed_slots,
@@ -942,7 +942,7 @@ struct KeptEntry {
 struct WorkerLevelOut {
     parents: Vec<ParentRecord>,
     edges: Vec<EdgeTarget>,
-    step_prop_fails: Vec<(String, EdgeTarget)>,
+    step_prop_fails: Vec<(u32, EdgeTarget)>,
     type_fails: Vec<(u32, String)>,
     inv_fails: Vec<(u32, u32)>,
     kept: Vec<KeptEntry>,
@@ -1122,6 +1122,7 @@ impl Drop for LeaveGuard<'_> {
 struct ParallelLevelTask {
     st: ExploreState,
     prior_inv_violated: Vec<bool>,
+    prior_step_violated: Vec<bool>,
     level_start: usize,
     frontier_len: usize,
     depth_cap: Option<u32>,
@@ -1250,6 +1251,7 @@ fn expand_level_worker<'s, H: Fn(&[Word]) -> u64 + Sync>(
     let hash_fn = shared.hash_fn;
     let seen = &task.st.seen;
     let prior_inv_violated = &task.prior_inv_violated;
+    let prior_step_violated = &task.prior_step_violated;
     let mut writer = task.level_table.writer(worker_idx);
     let mut local_distinct: usize = 0;
 
@@ -1416,16 +1418,21 @@ fn expand_level_worker<'s, H: Fn(&[Word]) -> u64 + Sync>(
 
                 out.edges.push(target);
 
-                if let Some(props) = &compiled.step_properties
-                    && succ != cur
-                {
-                    match failing_step(checks, heap, props, cur, succ) {
-                        Ok(Some(name)) => out.step_prop_fails.push((name, target)),
-                        Ok(None) => {}
-                        Err(_) => {
-                            stop = ParentStop::Incomplete;
-                            unconditional_err = true;
-                            return Ok(false);
+                if succ != cur {
+                    for (sp_idx, sp) in compiled.step_property_checks.iter().enumerate() {
+                        if prior_step_violated[sp_idx] {
+                            continue;
+                        }
+                        match checks.holds(heap, &sp.entry, cur, Some(succ)) {
+                            Ok(true) => {}
+                            Ok(false) => out.step_prop_fails.push((sp_idx as u32, target)),
+                            Err(_) => {
+                                // Do NOT lower `task.cut`: an earlier parent in this level may
+                                // already have falsified `sp`, making this error unreachable in
+                                // sequential BFS; Phase B replays this parent exactly.
+                                stop = ParentStop::Incomplete;
+                                return Ok(false);
+                            }
                         }
                     }
                 }
@@ -1814,18 +1821,24 @@ fn expand_single_parent<'s>(
 
         out.push(target_idx);
 
-        // Check step properties on non-stuttering transitions.
-        if let Some(props) = &compiled.step_properties
-            && succ != cur.as_slice()
-        {
-            match failing_step(checks, heap, props, cur, succ) {
-                Ok(Some(name)) => {
-                    st.step_property_violations.entry(name).or_insert((u, target_idx));
+        // Check each step property independently on non-stuttering transitions.
+        if succ != cur.as_slice() {
+            for sp in &compiled.step_property_checks {
+                if st.step_property_violations.contains_key(&sp.name) {
+                    continue;
                 }
-                Ok(None) => {}
-                Err(err) => {
-                    step_err = Some(format!("evaluating step property: {}", err.message));
-                    return Ok(false);
+                match checks.holds(heap, &sp.entry, cur, Some(succ)) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        st.step_property_violations.insert(sp.name.clone(), (u, target_idx));
+                    }
+                    Err(err) => {
+                        step_err = Some(format!(
+                            "evaluating step property {}: {}",
+                            sp.name, err.message
+                        ));
+                        return Ok(false);
+                    }
                 }
             }
         }
@@ -2200,14 +2213,15 @@ fn commit_parallel_level<'s>(
         if rec.step_fail_len > 0 {
             let fails =
                 &wout.step_prop_fails[rec.step_fail_start..rec.step_fail_start + rec.step_fail_len];
-            for (name, e) in fails {
+            for &(sp_idx, e) in fails {
                 let target = match e.as_level() {
                     Some(id) => level_to_global[id.worker()][id.index()]
                         .map(NonZeroU32::get)
                         .ok_or_else(|| "missing global id for committed level state".to_owned())?,
                     None => e.as_prior(),
                 };
-                st.step_property_violations.entry(name.clone()).or_insert((u, target));
+                let sp_name = &compiled.step_property_checks[sp_idx as usize].name;
+                st.step_property_violations.entry(sp_name.clone()).or_insert((u, target));
             }
         }
 
@@ -2552,10 +2566,16 @@ fn explore_here_with_hash_stats(
                     .iter()
                     .map(|inv| st.invariant_violations.contains_key(&inv.name))
                     .collect();
+                let prior_step_violated: Vec<bool> = compiled
+                    .step_property_checks
+                    .iter()
+                    .map(|sp| st.step_property_violations.contains_key(&sp.name))
+                    .collect();
 
                 let task = Arc::new(ParallelLevelTask {
                     st,
                     prior_inv_violated,
+                    prior_step_violated,
                     level_start,
                     frontier_len,
                     depth_cap,
