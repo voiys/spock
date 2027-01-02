@@ -125,6 +125,7 @@ fn assert_graphs_equal(a: &ExploredGraph, b: &ExploredGraph) {
     assert_eq!(a.constrained_type_violations, b.constrained_type_violations);
     assert_eq!(a.step_property_violations, b.step_property_violations);
     assert_eq!(a.constrained_step_property_violations, b.constrained_step_property_violations);
+    assert_eq!(a.is_probabilistic, b.is_probabilistic);
     assert_eq!(a.state_depth, b.state_depth);
     assert_eq!(a.parent, b.parent);
     for u in 0..a.state_count() {

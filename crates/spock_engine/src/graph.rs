@@ -148,6 +148,8 @@ pub struct ExploredGraph {
     pub step_property_violations: BTreeMap<String, (u32, u32)>,
     /// First violating `from_idx` per failed step property on a constrained-out step.
     pub constrained_step_property_violations: BTreeMap<String, u32>,
+    /// Whether this model uses probabilistic (`random`) MDP transitions (`Program::probability_model`).
+    pub is_probabilistic: bool,
 }
 
 impl fmt::Debug for ExploredGraph {
@@ -164,6 +166,7 @@ impl fmt::Debug for ExploredGraph {
             .field("truncated", &self.truncated)
             .field("truncation_reason", &self.truncation_reason)
             .field("stopped_reason", &self.stopped_reason)
+            .field("is_probabilistic", &self.is_probabilistic)
             .finish_non_exhaustive()
     }
 }
@@ -223,6 +226,7 @@ impl ExploredGraph {
             constrained_type_violations: BTreeMap::new(),
             step_property_violations: BTreeMap::new(),
             constrained_step_property_violations: BTreeMap::new(),
+            is_probabilistic: false,
         }
     }
 
@@ -2619,6 +2623,7 @@ fn explore_here_with_hash_stats(
     options: &GraphOptions,
     hash_fn: impl Fn(&[Word]) -> u64 + Sync,
 ) -> Result<(ExploredGraph, bool), String> {
+    let is_probabilistic = program.probability_model()?;
     let started = Instant::now();
     let max_workers = threads::workers(options.workers);
     let store_writers = if max_workers > 1 { max_workers + 1 } else { 1 };
@@ -3043,6 +3048,7 @@ fn explore_here_with_hash_stats(
             constrained_type_violations: st.constrained_type_violations,
             step_property_violations: st.step_property_violations,
             constrained_step_property_violations: st.constrained_step_property_violations,
+            is_probabilistic,
         },
         promoted,
     ))
@@ -3160,6 +3166,7 @@ mod tests {
             a.constrained_step_property_violations, b.constrained_step_property_violations,
             "constrained_step_property_violations differ"
         );
+        assert_eq!(a.is_probabilistic, b.is_probabilistic, "is_probabilistic differs");
     }
 
     #[test]
@@ -3335,6 +3342,7 @@ model m {
         assert_eq!(a.constrained_type_violations, b.constrained_type_violations);
         assert_eq!(a.step_property_violations, b.step_property_violations);
         assert_eq!(a.constrained_step_property_violations, b.constrained_step_property_violations);
+        assert_eq!(a.is_probabilistic, b.is_probabilistic);
         for u in 0..a.state_count() {
             assert_eq!(a.successors(u), b.successors(u), "successors differ at state {u}");
             assert_eq!(a.depth_of(u), b.depth_of(u), "depth differs at state {u}");

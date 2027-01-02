@@ -920,3 +920,86 @@ fn symmetry_and_view_reductions_do_not_fabricate_self_loops_or_false_diffs() {
     )[0];
     assert_eq!(r_inf.verdict, Verdict::Unknown, "notes: {:?}", r_inf.notes);
 }
+
+#[test]
+fn probabilistic_models_refuse_flattened_lts_equivalence_while_preserving_property_diffs() {
+    // Regression for T71: DTMC, trapping MDP, and purely demonic model share identical
+    // flattened support graphs (`0 -> {0, 1}`, `1 -> {1}`), yet differ semantically on
+    // `almost_surely(eventually(done))`. Without a distinguishing declared property, `spock diff`
+    // must return `Unknown` (exit 15), never `Identical` (exit 0); with the declared property it
+    // must still report `Differs` with `Witness::Property`.
+    let dtmc = r#"
+        struct State { done: Bool }
+        impl State {
+            action init() -> State { State { done: false } }
+            action next(self) -> State {
+                any {
+                    { require self.done; Self { done: true } },
+                    { require !self.done; random b in {false, true} { Self { done: b } } },
+                }
+            }
+            fn is_done(self) -> Bool { self.done }
+            fn reach_done() -> Temporal { almost_surely(eventually(State::is_done)) }
+        }
+        model m { init = State::init; next = State::next; deadlock = false; }
+        model m_prop {
+            init = State::init;
+            next = State::next;
+            properties = [State::reach_done];
+            deadlock = false;
+        }
+    "#;
+    let mdp_trap = r#"
+        struct State { done: Bool }
+        impl State {
+            action init() -> State { State { done: false } }
+            action next(self) -> State {
+                any {
+                    { require self.done; Self { done: true } },
+                    { require !self.done; random b in {false, true} { Self { done: b } } },
+                    { require !self.done; Self { done: false } },
+                }
+            }
+            fn is_done(self) -> Bool { self.done }
+            fn reach_done() -> Temporal { almost_surely(eventually(State::is_done)) }
+        }
+        model m { init = State::init; next = State::next; deadlock = false; }
+        model m_prop {
+            init = State::init;
+            next = State::next;
+            properties = [State::reach_done];
+            deadlock = false;
+        }
+    "#;
+    let demonic = r#"
+        struct State { done: Bool }
+        impl State {
+            action init() -> State { State { done: false } }
+            action next(self) -> State {
+                any {
+                    { require self.done; Self { done: true } },
+                    { require !self.done; any b in {false, true} { Self { done: b } } },
+                }
+            }
+            fn is_done(self) -> Bool { self.done }
+        }
+        model m { init = State::init; next = State::next; deadlock = false; }
+    "#;
+
+    let opts_m = DiffOptions { model: Some("m".into()), ..DiffOptions::default() };
+    let r_dm = &diff_spock_strs(dtmc, mdp_trap, &opts_m)[0];
+    assert_eq!(r_dm.verdict, Verdict::Unknown, "DTMC vs MDP trap must not be identical: {:?}", r_dm.notes);
+    assert!(r_dm.notes.iter().any(|n| n.contains("probabilistic")));
+
+    let r_dd = &diff_spock_strs(dtmc, demonic, &opts_m)[0];
+    assert_eq!(r_dd.verdict, Verdict::Unknown, "DTMC vs demonic must not be identical: {:?}", r_dd.notes);
+    assert!(r_dd.notes.iter().any(|n| n.contains("probabilistic")));
+
+    let opts_prop = DiffOptions { model: Some("m_prop".into()), ..DiffOptions::default() };
+    let r_prop = &diff_spock_strs(dtmc, mdp_trap, &opts_prop)[0];
+    assert_eq!(r_prop.verdict, Verdict::Differs, "notes: {:?}", r_prop.notes);
+    assert_eq!(
+        r_prop.witness,
+        Some(Witness::Property { formula: "State::reach_done".into(), side: "a".into() })
+    );
+}

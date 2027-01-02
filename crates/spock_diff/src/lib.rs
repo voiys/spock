@@ -575,6 +575,29 @@ fn diff_programs_with_iso_budget_timed(
             };
         }
 
+        // `explore_graph` flattens `Step::Random` into plain support edges without preserving
+        // MDP choice boundaries or distributions; behavioural LTS equivalence on flattened
+        // support graphs is unsound (e.g. a DTMC, a trapping MDP, and a purely demonic model can
+        // share identical support edges while differing on `almost_surely(eventually(...))`).
+        if ga.is_probabilistic || gb.is_probabilistic {
+            let msg = if ga.is_probabilistic != gb.is_probabilistic {
+                "one side uses probabilistic (`random`) MDP transitions while the other uses nondeterministic transitions; flattened support-graph equivalence is unsound (verdict stays unknown unless distinguished by declared properties)"
+            } else {
+                "probabilistic (`random`) models use MDP choice semantics; behavioural equivalence on flattened support graphs is not supported (verdict stays unknown unless distinguished by declared properties)"
+            };
+            notes.push(msg.into());
+            return DiffReport {
+                a: info_a,
+                b: info_b,
+                verdict: Verdict::Unknown,
+                structural,
+                behaviour: Some(behaviour),
+                witness: None,
+                properties,
+                notes,
+            };
+        }
+
         let common = CommonFields::compute(prog_a, prog_b);
         let projected = if !common.is_empty() {
             Some(project_labels(&common, prog_a, &ga, prog_b, &gb))

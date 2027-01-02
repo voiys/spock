@@ -900,4 +900,123 @@ theorem not_almostSurely_cylinder_lower_bound {S : Type} (fs : FiniteStates S)
   rcases least_nat_witness (Q := fun j => iterate F j s₀) hM₀ with ⟨d₀, _, hd₀, hd₀min⟩
   exact ⟨π, hValidPi, hMain d₀ s₀ hd₀ hd₀min⟩
 
+/-- **Flattened Support-Graph Equivalence Unsoundness Witness (`supportEdge_flattening_unsound_witness`, T71):**
+    Three 2-state MDPs over `Bool` — a DTMC (`false` draws uniformly from `[false, true]`),
+    a trapping MDP (`false` chooses between `[false, true]` and `[false]`), and a purely
+    demonic model (`false` chooses between `[false]` and `[true]`) — induce the **exact same**
+    flattened `SupportEdge` digraph, yet `AlmostSurelyAttractor` holds for `M_dtmc` and FAILS
+    for both `M_mdp_trap` and `M_demonic`. Therefore plain-LTS equivalence on flattened
+    support graphs cannot soundly establish equivalence of probabilistic (`random`) models. -/
+theorem supportEdge_flattening_unsound_witness :
+    let fs : FiniteStates Bool := ⟨[false, true], fun b => by cases b <;> simp⟩
+    let M_dtmc : MDP Bool :=
+      { init := (· = false)
+        steps := fun s d => (s = false ∧ d = [false, true]) ∨ (s = true ∧ d = [true])
+        nonempty := by
+          rintro s d (⟨_, rfl⟩ | ⟨_, rfl⟩) h <;> cases h }
+    let M_mdp_trap : MDP Bool :=
+      { init := (· = false)
+        steps := fun s d =>
+          (s = false ∧ (d = [false, true] ∨ d = [false])) ∨ (s = true ∧ d = [true])
+        nonempty := by
+          rintro s d (⟨_, rfl | rfl⟩ | ⟨_, rfl⟩) h <;> cases h }
+    let M_demonic : MDP Bool :=
+      { init := (· = false)
+        steps := fun s d =>
+          (s = false ∧ (d = [false] ∨ d = [true])) ∨ (s = true ∧ d = [true])
+        nonempty := by
+          rintro s d (⟨_, rfl | rfl⟩ | ⟨_, rfl⟩) h <;> cases h }
+    let P : Bool → Prop := (· = true)
+    (∀ s s', SupportEdge M_dtmc s s' ↔ SupportEdge M_mdp_trap s s') ∧
+    (∀ s s', SupportEdge M_dtmc s s' ↔ SupportEdge M_demonic s s') ∧
+    AlmostSurelyAttractor fs M_dtmc P false ∧
+    ¬ AlmostSurelyAttractor fs M_mdp_trap P false ∧
+    ¬ AlmostSurelyAttractor fs M_demonic P false := by
+  intro fs M_dtmc M_mdp_trap M_demonic P
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · intro s s'
+    cases s <;> cases s' <;> constructor
+    · rintro ⟨d, (⟨_, rfl⟩ | ⟨h, _⟩), hmem⟩
+      · exact ⟨[false, true], Or.inl ⟨rfl, Or.inl rfl⟩, by simp⟩
+      · cases h
+    · rintro ⟨d, (⟨_, rfl | rfl⟩ | ⟨h, _⟩), hmem⟩
+      · exact ⟨[false, true], Or.inl ⟨rfl, rfl⟩, by simp⟩
+      · exact ⟨[false, true], Or.inl ⟨rfl, rfl⟩, by simp⟩
+      · cases h
+    · rintro ⟨d, (⟨_, rfl⟩ | ⟨h, _⟩), hmem⟩
+      · exact ⟨[false, true], Or.inl ⟨rfl, Or.inl rfl⟩, by simp⟩
+      · cases h
+    · rintro ⟨d, (⟨_, rfl | rfl⟩ | ⟨h, _⟩), hmem⟩
+      · exact ⟨[false, true], Or.inl ⟨rfl, rfl⟩, by simp⟩
+      · simp at hmem
+      · cases h
+    · rintro ⟨d, (⟨h, _⟩ | ⟨_, rfl⟩), hmem⟩
+      · cases h
+      · simp at hmem
+    · rintro ⟨d, (⟨h, _⟩ | ⟨_, rfl⟩), hmem⟩
+      · cases h
+      · simp at hmem
+    · rintro ⟨d, (⟨h, _⟩ | ⟨_, rfl⟩), hmem⟩
+      · cases h
+      · exact ⟨[true], Or.inr ⟨rfl, rfl⟩, by simp⟩
+    · rintro ⟨d, (⟨h, _⟩ | ⟨_, rfl⟩), hmem⟩
+      · cases h
+      · exact ⟨[true], Or.inr ⟨rfl, rfl⟩, by simp⟩
+  · intro s s'
+    cases s <;> cases s' <;> constructor
+    · rintro ⟨d, (⟨_, rfl⟩ | ⟨h, _⟩), hmem⟩
+      · exact ⟨[false], Or.inl ⟨rfl, Or.inl rfl⟩, by simp⟩
+      · cases h
+    · rintro ⟨d, (⟨_, rfl | rfl⟩ | ⟨h, _⟩), hmem⟩
+      · exact ⟨[false, true], Or.inl ⟨rfl, rfl⟩, by simp⟩
+      · simp at hmem
+      · cases h
+    · rintro ⟨d, (⟨_, rfl⟩ | ⟨h, _⟩), hmem⟩
+      · exact ⟨[true], Or.inl ⟨rfl, Or.inr rfl⟩, by simp⟩
+      · cases h
+    · rintro ⟨d, (⟨_, rfl | rfl⟩ | ⟨h, _⟩), hmem⟩
+      · simp at hmem
+      · exact ⟨[false, true], Or.inl ⟨rfl, rfl⟩, by simp⟩
+      · cases h
+    · rintro ⟨d, (⟨h, _⟩ | ⟨_, rfl⟩), hmem⟩
+      · cases h
+      · simp at hmem
+    · rintro ⟨d, (⟨h, _⟩ | ⟨_, rfl⟩), hmem⟩
+      · cases h
+      · simp at hmem
+    · rintro ⟨d, (⟨h, _⟩ | ⟨_, rfl⟩), hmem⟩
+      · cases h
+      · exact ⟨[true], Or.inr ⟨rfl, rfl⟩, by simp⟩
+    · rintro ⟨d, (⟨h, _⟩ | ⟨_, rfl⟩), hmem⟩
+      · cases h
+      · exact ⟨[true], Or.inr ⟨rfl, rfl⟩, by simp⟩
+  · -- `AlmostSurelyAttractor fs M_dtmc P false`: `Z := fun _ => True` is a post-fixed point of `asOuter`.
+    apply gfp_greatest fs (asOuter_mono fs M_dtmc P) (Z := fun _ => True) _ false trivial
+    intro u _
+    have hTrue : lfp fs (asInnerStep M_dtmc P (fun _ => True)) true :=
+      (lfp_fixed fs (asInnerStep_mono M_dtmc P (fun _ => True)) true).1 (Or.inl rfl)
+    cases u with
+    | true => exact hTrue
+    | false =>
+      apply (lfp_fixed fs (asInnerStep_mono M_dtmc P (fun _ => True)) false).1
+      right
+      refine ⟨⟨[false, true], Or.inl ⟨rfl, rfl⟩⟩, ?_⟩
+      rintro d (⟨_, rfl⟩ | ⟨h, _⟩)
+      · exact ⟨fun _ _ => trivial, true, by simp, hTrue⟩
+      · cases h
+  · -- `¬ AlmostSurelyAttractor fs M_mdp_trap P false`: `T := (· = false)` is a `¬P`-trap.
+    intro hAS
+    have hTrap : IsTrap M_mdp_trap P (· = false) := by
+      rintro s rfl
+      refine ⟨by decide, Or.inr ⟨[false], Or.inl ⟨rfl, Or.inr rfl⟩, ?_⟩⟩
+      intro u hu; simp at hu; exact hu
+    exact almostSurely_disjoint_trap fs M_mdp_trap P (· = false) hTrap false hAS rfl
+  · -- `¬ AlmostSurelyAttractor fs M_demonic P false`: `T := (· = false)` is a `¬P`-trap.
+    intro hAS
+    have hTrap : IsTrap M_demonic P (· = false) := by
+      rintro s rfl
+      refine ⟨by decide, Or.inr ⟨[false], Or.inl ⟨rfl, Or.inl rfl⟩, ?_⟩⟩
+      intro u hu; simp at hu; exact hu
+    exact almostSurely_disjoint_trap fs M_demonic P (· = false) hTrap false hAS rfl
+
 end TypedTLA
