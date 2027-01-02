@@ -798,3 +798,125 @@ fn terminal_states_never_equate_to_unintended_deadlocks() {
     assert_eq!(rs.verdict, Verdict::Differs, "asymmetric terminal/deadlock must differ: {:?}", rs.notes);
     assert!(rs.witness.is_some());
 }
+
+#[test]
+fn symmetry_and_view_reductions_do_not_fabricate_self_loops_or_false_diffs() {
+    // Regression for T23: `spock diff` must ignore explicit `symmetry` and `view` reductions
+    // during exploration so `view` cannot fabricate self-loops or collapse distinct behaviors
+    // and `symmetry` cannot drop symmetric states into bogus trace witnesses.
+    let view_a = r#"
+        struct State { x: 0..=1, y: 0..=1 }
+        impl State {
+            action init() -> State { State { x: 0, y: 0 } }
+            action next(self) -> State {
+                any {
+                    { require self.y == 0; Self { ..self, y: 1 } },
+                    { require self.x == 0; Self { ..self, x: 1 } },
+                }
+            }
+            fn v(self) -> 0..=1 { self.x }
+        }
+        model m { init = State::init; next = State::next; view = State::v; deadlock = false; }
+    "#;
+    let view_b = r#"
+        struct State { x: 0..=1, y: 0..=1 }
+        impl State {
+            action init() -> State { State { x: 0, y: 0 } }
+            action next(self) -> State {
+                any {
+                    Self { ..self },
+                    { require self.x == 0; Self { ..self, x: 1 } },
+                }
+            }
+            fn v(self) -> 0..=1 { self.x }
+        }
+        model m { init = State::init; next = State::next; view = State::v; deadlock = false; }
+    "#;
+    let view_a_unreduced = r#"
+        struct State { x: 0..=1, y: 0..=1 }
+        impl State {
+            action init() -> State { State { x: 0, y: 0 } }
+            action next(self) -> State {
+                any {
+                    { require self.y == 0; Self { ..self, y: 1 } },
+                    { require self.x == 0; Self { ..self, x: 1 } },
+                }
+            }
+            fn v(self) -> 0..=1 { self.x }
+        }
+        model m { init = State::init; next = State::next; deadlock = false; }
+    "#;
+
+    let r_ab = &diff_spock_strs(view_a, view_b, &DiffOptions::default())[0];
+    assert_eq!(r_ab.verdict, Verdict::Differs, "notes: {:?}", r_ab.notes);
+    assert!(r_ab.notes.iter().any(|n| n.contains("symmetry/view reductions ignored")));
+
+    let r_same = &diff_spock_strs(view_a, view_a_unreduced, &DiffOptions::default())[0];
+    assert_eq!(r_same.verdict, Verdict::Identical, "notes: {:?}", r_same.notes);
+
+    // Explicit `symmetry` with permuted atom declaration order must not emit a bogus trace diff.
+    let sym_a = r#"
+        type Node;
+        struct State { active: Set<Node> }
+        impl State {
+            action init() -> State { State { active: {} } }
+            action next(self) -> State {
+                any n: Node {
+                    require !(n in self.active);
+                    State { active: self.active | {n} }
+                }
+            }
+        }
+        model m {
+            type Node = {n1, n2};
+            symmetry = [Node];
+            init = State::init;
+            next = State::next;
+            deadlock = false;
+        }
+    "#;
+    let sym_b = r#"
+        type Node;
+        struct State { active: Set<Node> }
+        impl State {
+            action init() -> State { State { active: {} } }
+            action next(self) -> State {
+                any n: Node {
+                    require !(n in self.active);
+                    State { active: self.active | {n} }
+                }
+            }
+        }
+        model m {
+            type Node = {n2, n1};
+            symmetry = [Node];
+            init = State::init;
+            next = State::next;
+            deadlock = false;
+        }
+    "#;
+    let r_sym = &diff_spock_strs(sym_a, sym_b, &DiffOptions::default())[0];
+    assert!(
+        matches!(r_sym.verdict, Verdict::Identical | Verdict::Bisimilar),
+        "symmetric models must not differ: {:?}, notes: {:?}",
+        r_sym.verdict,
+        r_sym.notes
+    );
+
+    // Infinite-state model with `view` must truncate cleanly to `Unknown` (never false `Identical`).
+    let inf_view = r#"
+        struct State { x: 0..=1, clock: Int }
+        impl State {
+            action init() -> State { State { x: 0, clock: 0 } }
+            action next(self) -> State { State { x: self.x, clock: self.clock + 1 } }
+            fn v(self) -> 0..=1 { self.x }
+        }
+        model m { init = State::init; next = State::next; view = State::v; deadlock = false; }
+    "#;
+    let r_inf = &diff_spock_strs(
+        inf_view,
+        inf_view,
+        &DiffOptions { max_states: 20, ..DiffOptions::default() },
+    )[0];
+    assert_eq!(r_inf.verdict, Verdict::Unknown, "notes: {:?}", r_inf.notes);
+}

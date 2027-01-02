@@ -1402,4 +1402,22 @@ theorem lossy_encoding_merges_distinct_states_witness :
     idL0 = 0 ∧ idL1 = 0 ∧ idF0 = 0 ∧ idF1 = 1 ∧ idF0 ≠ idF1 := by
   decide
 
+/-- **View-Quotient Spurious Self-Loop Witness (`view_quotient_spurious_self_loop_witness`, T23):**
+    For concrete states `s0 = [0, 0]` and `s1 = [0, 1]` with concrete transition `s0 → s1`
+    (no self-loop on `s0`) and view projection `viewKey [x, _] = [x]`, keyed interning assigns
+    both `s0` and `s1` ID `0` (creating a spurious self-loop `0 → 0`), whereas unkeyed exact
+    interning (`apply_reductions = false`) keeps them distinct (`0 ≠ 1`). -/
+theorem view_quotient_spurious_self_loop_witness :
+    let s0 : List Nat := [0, 0]
+    let s1 : List Nat := [0, 1]
+    let viewKey : List Nat → List Nat := fun st => st.take 1
+    let exactKey : List Nat → List Nat := fun st => st
+    let hash : List Nat → Nat := fun _ => 0
+    let (cV1, idV0) := compactInternOne 1 viewKey hash CompactArena.empty s0
+    let (_, idV1) := compactInternOne 1 viewKey hash cV1 s1
+    let (cE1, idE0) := compactInternOne 2 exactKey hash CompactArena.empty s0
+    let (_, idE1) := compactInternOne 2 exactKey hash cE1 s1
+    idV0 = 0 ∧ idV1 = 0 ∧ idE0 = 0 ∧ idE1 = 1 ∧ idE0 ≠ idE1 := by
+  decide
+
 end TypedTLA

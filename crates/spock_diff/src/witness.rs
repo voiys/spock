@@ -161,6 +161,8 @@ pub fn evaluate_properties_with_workers(
                 single.model.invariants.clear();
                 single.model.inductive.clear();
                 single.model.step_properties.clear();
+                single.model.symmetry.clear();
+                single.model.view = None;
                 single.model.properties = vec![prop.clone()];
                 let mut opts = EngineOptions::exact();
                 opts.max_distinct = Some(max_states);

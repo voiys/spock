@@ -56,11 +56,20 @@ pub struct GraphOptions {
     /// Number of worker threads for level-synchronous parallel BFS (`0` or `1` = single-threaded
     /// inline execution; `> 1` = deterministic parallel BFS matching `workers = 1` bit-for-bit).
     pub workers: usize,
+    /// Whether to apply explicit `model.symmetry` and `model.view` quotient reductions during
+    /// exploration (`true` by default; `spock_diff` sets `false` for exact unreduced comparison).
+    pub apply_reductions: bool,
 }
 
 impl Default for GraphOptions {
     fn default() -> Self {
-        Self { max_states: 1_000_000, max_depth: None, backend: Backend::default(), workers: 1 }
+        Self {
+            max_states: 1_000_000,
+            max_depth: None,
+            backend: Backend::default(),
+            workers: 1,
+            apply_reductions: true,
+        }
     }
 }
 
@@ -2640,9 +2649,14 @@ fn explore_here_with_hash_stats(
         }
     }
 
-    compiled.symmetry =
-        Symmetry::new(program, &compiled.code.layout, &mut heap, &compiled.consts, false)
-            .map_err(|e| e.message)?;
+    if options.apply_reductions {
+        compiled.symmetry =
+            Symmetry::new(program, &compiled.code.layout, &mut heap, &compiled.consts, false)
+                .map_err(|e| e.message)?;
+    } else {
+        compiled.symmetry = None;
+        compiled.view = None;
+    }
 
     // Promote to Cranelift native machine code before `init` when `init` iterates over large
     // function/subset spaces (matching `search.rs`).

@@ -486,8 +486,19 @@ fn diff_programs_with_iso_budget_timed(
     let graph_opts = GraphOptions {
         max_states: options.max_states,
         max_depth: options.depth,
+        apply_reductions: false,
         ..Default::default()
     };
+    if !prog_a.model.symmetry.is_empty()
+        || prog_a.model.view.is_some()
+        || !prog_b.model.symmetry.is_empty()
+        || prog_b.model.view.is_some()
+    {
+        notes.push(
+            "explicit symmetry/view reductions ignored during semantic diff for exact transition-system comparison"
+                .into(),
+        );
+    }
 
     let ExploredSides { a: ga, b: gb } =
         match explore_both_sides(prog_a, prog_b, &graph_opts, options, timing) {
@@ -1055,8 +1066,15 @@ fn diff_one_sided(
         max_states: options.max_states,
         max_depth: options.depth,
         workers: options.effective_workers(),
+        apply_reductions: false,
         ..Default::default()
     };
+    if !loaded.program.model.symmetry.is_empty() || loaded.program.model.view.is_some() {
+        notes.push(
+            "explicit symmetry/view reductions ignored during semantic diff for exact transition-system comparison"
+                .into(),
+        );
+    }
     let t_exp = Instant::now();
     let explore_res = explore_graph(&loaded.program, &graph_opts);
     let exp_dur = t_exp.elapsed();
