@@ -267,6 +267,7 @@ fn lower_prepared(
         fn_types: Vec::new(),
         fn_type_by_sig: HashMap::new(),
         fn_type_by_ty: HashMap::new(),
+        collapsed_apply_ctors: HashMap::new(),
         try_tmp_counter: 0,
     };
     lowerer.run()?;
@@ -854,6 +855,9 @@ struct Lowerer<'a> {
     fn_types: Vec<defunc::FnTypeEntry>,
     fn_type_by_sig: HashMap<defunc::FnSig, usize>,
     fn_type_by_ty: HashMap<Ty, usize>,
+    /// Single-arm zero-capture `__apply_N` dispatchers whose outer `Match` was collapsed to
+    /// inline the lone arm body directly: maps `apply_fn -> (fn_variant_type_id, ctor_idx)`.
+    collapsed_apply_ctors: HashMap<FnId, (TypeId, u32)>,
     /// Monotonic counter for hygienic temporary bindings created during `?` hoisting.
     try_tmp_counter: u32,
 }

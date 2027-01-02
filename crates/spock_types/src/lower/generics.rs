@@ -512,8 +512,9 @@ impl<'a> Lowerer<'a> {
         let mut matched_key: Option<String> = None;
         if !self.trait_bindings.is_empty() {
             let prefix = format!("{base_key}<");
-            let bindings: Vec<(String, String)> =
+            let mut bindings: Vec<(String, String)> =
                 self.trait_bindings.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            bindings.sort();
             for (bk, bv) in bindings {
                 let matches = if bk == inst_key {
                     true

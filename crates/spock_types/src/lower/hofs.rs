@@ -919,6 +919,7 @@ impl<'a> Lowerer<'a> {
                     matches!(&arg.value.kind, ast::ExprKind::Set(xs) if xs.is_empty())
                         .then_some(set_node);
                 let start_ir = self.expr(b, &arg.value, expected_start)?;
+                self.forbid_opaque_expr(b, &start_ir, "`reachable`")?;
                 let frontier = if self.compatible(start_ir.ty, set_node) {
                     self.coerce_expr(b, start_ir, set_node)
                 } else {

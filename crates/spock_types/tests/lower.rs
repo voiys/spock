@@ -658,7 +658,7 @@ fn assumptions_are_functions_of_the_constants_and_may_be_all_a_model_checks() {
 
 #[test]
 fn fairness_properties_and_refinements_work_on_ghost_state_while_user_steps_to_stays_blocked() {
-    // Regression for T72: synthetic fairness/refinement predicate actions (`action_to` with
+    // Synthetic fairness/refinement predicate actions (`action_to` with
     // `changes` and `action_moves`) are property predicates, not model transitions, so they
     // must lower cleanly on `#ghost` states — while user-action `steps_to(...)` on `#ghost`
     // state remains rejected for ghost non-interference.
@@ -1716,7 +1716,7 @@ fn a_record_indexes_by_a_variant_naming_its_fields() {
 
 #[test]
 fn record_label_indexing_joins_and_coerces_heterogeneous_fields() {
-    // Regression for T25: indexing a struct with `(Nat, Int)` or `(Option<Int>, Option<0..=1>)`
+    // Indexing a struct with `(Nat, Int)` or `(Option<Int>, Option<0..=1>)`
     // fields must compute a commutative least-upper-bound result type and coerce each field arm
     // rather than stamping the first field's type directly onto all arms.
     let has_to_nat = |prog: &spock_ir::Program, fn_name: &str| -> bool {
@@ -1786,7 +1786,7 @@ fn record_label_indexing_joins_and_coerces_heterogeneous_fields() {
 
 #[test]
 fn relational_closure_rclosure_reachable_and_join_coerce_heterogeneous_nodes() {
-    // Regression for T26: heterogeneous relation pairs `(Nat, Int)` and `(Option<Int>, Option<0..=1>)`
+    // Heterogeneous relation pairs `(Nat, Int)` and `(Option<Int>, Option<0..=1>)`
     // must join and coerce both endpoints into a uniform node type so `Nat` checks emit `ToNat`
     // and `Option` TypeIds never mismatch at runtime.
     let src_nat = r#"
@@ -1852,7 +1852,7 @@ fn relational_closure_rclosure_reachable_and_join_coerce_heterogeneous_nodes() {
 
 #[test]
 fn non_exhaustive_match_on_recursive_variants_terminates_cleanly() {
-    // Regression for T27: Maranget's `uncovered` must short-circuit on empty pattern matrices
+    // Maranget's `uncovered` must short-circuit on empty pattern matrices
     // instead of expanding recursive constructors infinitely into OOM.
     let e1 = error(
         "type List = Cons(Int, List) | Nil
@@ -1886,7 +1886,7 @@ fn non_exhaustive_match_on_recursive_variants_terminates_cleanly() {
 
 #[test]
 fn ghost_taint_propagates_through_constants_holding_closures_and_fn_refs() {
-    // Regression for T28: constants holding ghost-reading fn-refs, closures, chained constants,
+    // Constants holding ghost-reading fn-refs, closures, chained constants,
     // or container constants must propagate ghost taint into actions (both directly and through
     // helper functions), while clean constants and struct-literal state constants stay allowed.
     let base = r#"
@@ -1936,4 +1936,24 @@ fn ghost_taint_propagates_through_constants_holding_closures_and_fn_refs() {
     );
     let prog = load("ghost_const_ok.spock", &ok_src, Some("m")).expect("clean consts allowed");
     assert_eq!(prog.validate(), Ok(()));
+
+    // Single capture-free closure whose top-level body is a user `match` collapses `__apply_*`
+    // without an outer constructor `Match`; ghost taint must still catch it.
+    let collapsed_match = r#"
+        struct State { x: Bool, #g: Bool }
+        const F: fn(State) -> Bool = fn(s: State) {
+            match s.x { true => s.#g, false => s.#g }
+        };
+        impl State {
+            action init() -> State { State { x: false, #g: false } }
+            action next(self) -> State {
+                require F(self);
+                State { x: true, #g: self.#g }
+            }
+        }
+        model m { init = State::init; next = State::next; }
+    "#;
+    let err = load("ghost_collapsed_match.spock", collapsed_match, Some("m"))
+        .expect_err("collapsed single-arm match closure reading ghost must be rejected");
+    assert!(err.to_string().contains("ghost"), "{err}");
 }

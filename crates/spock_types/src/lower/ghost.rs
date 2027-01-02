@@ -30,7 +30,11 @@ impl<'a> Lowerer<'a> {
             return Ok(());
         }
 
-        let ghost_info = compute_ghost_info(&self.program, &self.synthetic_actions);
+        let ghost_info = compute_ghost_info(
+            &self.program,
+            &self.synthetic_actions,
+            &self.collapsed_apply_ctors,
+        );
 
         for (idx, action) in self.program.actions.iter().enumerate() {
             let aid = ActionId(idx as u32);
@@ -107,7 +111,7 @@ struct GhostInfo {
 type CtorKey = (TypeId, u32);
 type GhostEdges = (Vec<FnId>, Vec<CtorKey>, Vec<ConstId>);
 
-fn ty_contains_def_in(
+pub(super) fn ty_contains_def_in(
     p: &Program,
     ty: Ty,
     defs: &HashSet<TypeId>,
@@ -140,7 +144,11 @@ fn ty_contains_def_in(
     }
 }
 
-fn compute_ghost_info(p: &Program, steps_to_ids: &HashSet<ActionId>) -> GhostInfo {
+fn compute_ghost_info(
+    p: &Program,
+    steps_to_ids: &HashSet<ActionId>,
+    collapsed_apply_ctors: &HashMap<FnId, CtorKey>,
+) -> GhostInfo {
     let mut fn_reads_ghost: HashSet<FnId> = HashSet::new();
     let mut ghost_ctors: HashSet<CtorKey> = HashSet::new();
     let mut const_reads_ghost: HashSet<ConstId> = HashSet::new();
@@ -161,7 +169,27 @@ fn compute_ghost_info(p: &Program, steps_to_ids: &HashSet<ActionId>) -> GhostInf
     for (i, f) in p.fns.iter().enumerate() {
         let fid = FnId(i as u32);
         if f.name.starts_with("__apply_") {
-            if let K::Match { arms, .. } = &f.body.kind {
+            if let Some(&(tid, ci)) = collapsed_apply_ctors.get(&fid) {
+                let mut reads = false;
+                let mut calls = Vec::new();
+                let mut ctors = Vec::new();
+                let mut consts = Vec::new();
+                scan_fn_expr(
+                    p,
+                    &steps_to_ghost,
+                    &f.body,
+                    &mut reads,
+                    &mut calls,
+                    &mut ctors,
+                    &mut consts,
+                );
+                if reads {
+                    ghost_ctors.insert((tid, ci));
+                }
+                ctor_edges.insert((tid, ci), (calls, ctors, consts));
+            } else if let K::Match { scrutinee, arms } = &f.body.kind
+                && matches!(scrutinee.kind, K::Local(LocalId(0)))
+            {
                 for (pat, arm_body) in arms {
                     if let Pattern::Ctor(tid, ci, _) = pat {
                         let mut reads = false;
@@ -183,27 +211,6 @@ fn compute_ghost_info(p: &Program, steps_to_ids: &HashSet<ActionId>) -> GhostInf
                         ctor_edges.insert((*tid, *ci), (calls, ctors, consts));
                     }
                 }
-            } else if let Some(fn_param) = f.locals.first()
-                && let Type::Def(tid) = *p.ty(fn_param.ty)
-            {
-                // Single-arm 0-capture collapsed `__apply_N`: its lone constructor is `(tid, 0)`.
-                let mut reads = false;
-                let mut calls = Vec::new();
-                let mut ctors = Vec::new();
-                let mut consts = Vec::new();
-                scan_fn_expr(
-                    p,
-                    &steps_to_ghost,
-                    &f.body,
-                    &mut reads,
-                    &mut calls,
-                    &mut ctors,
-                    &mut consts,
-                );
-                if reads {
-                    ghost_ctors.insert((tid, 0));
-                }
-                ctor_edges.insert((tid, 0), (calls, ctors, consts));
             }
             continue;
         }

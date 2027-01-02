@@ -744,4 +744,37 @@ model pinned {{ ..unpinned; type Boxed<Int> = Good; }}"
     assert_eq!(p_bad.show(p_bad.state_fields()[0].ty), "Bad");
     let p_pin = ok_model(&via_alias, "pinned");
     assert_eq!(p_pin.show(p_pin.state_fields()[0].ty), "Good");
+
+    // 6. Range-specialized model names like `m[Store<0..=2>=Mem]` must round-trip cleanly.
+    let range_spec = r#"
+        trait Store<V> { action init() -> Self; }
+        struct MemA<V> { x: Option<V> }
+        struct MemB<V> { x: Option<V> }
+        impl<V> Store<V> for MemA<V> { action init() -> Self { MemA { x: None } } }
+        impl<V> Store<V> for MemB<V> { action init() -> Self { MemB { x: None } } }
+        struct State { db: any Store<0..=2> }
+        impl State {
+            action init() -> State { let db = Store::<0..=2>::init(); State { db } }
+            action next(self) -> State { self }
+        }
+        model m { init = State::init; next = State::next; }
+    "#;
+    let range_models = models(&parse(range_spec).unwrap());
+    assert_eq!(range_models, vec!["m[Store<0..=2>=MemA]", "m[Store<0..=2>=MemB]"]);
+    for name in &range_models {
+        ok_model(range_spec, name);
+    }
+
+    // 7. Polymorphic-recursive generic structs must terminate during model discovery even when
+    //    trait implementations are in scope (before lowering diagnoses polymorphic recursion).
+    let poly_rec = format!(
+        "{base}
+        struct Grow<T> {{ next: Seq<Grow<Option<T>>> }}
+        impl<T> Grow<T> {{
+            action init() -> Self {{ Grow {{ next: [] }} }}
+            action next(self) -> Self {{ self }}
+        }}
+        model m {{ init = Grow::<Bool>::init; next = Grow::<Bool>::next; }}"
+    );
+    assert_eq!(models(&parse(&poly_rec).unwrap()), vec!["m"]);
 }

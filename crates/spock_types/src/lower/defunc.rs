@@ -560,6 +560,7 @@ impl<'a> Lowerer<'a> {
                 // Single-constructor, zero-capture function type: skip the `Match` tag dispatch
                 // completely and inline the lone closure body directly as `__apply_N`'s body.
                 let mut arm = entry.arms.pop().unwrap();
+                self.collapsed_apply_ctors.insert(apply_fn, (type_id, arm.ctor_idx));
                 let mut map = Vec::with_capacity(arm.locals.len());
                 for i in 0..arm.param_count {
                     map.push(LocalId((1 + i) as u32));

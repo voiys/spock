@@ -592,7 +592,7 @@ model m {{ init = App::init; next = App::next; }}"
 
 #[test]
 fn spec_fn_isolation_propagates_through_constants_holding_closures_and_fn_refs() {
-    // Regression for T29: `spec fn` usage stored in a constant (directly, via closure,
+    // `spec fn` usage stored in a constant (directly, via closure,
     // chained constant, container constant, or helper function) must be rejected inside actions,
     // while clean constants and invariant uses of `spec fn` constants stay allowed.
     let base = r#"
@@ -638,6 +638,23 @@ fn spec_fn_isolation_propagates_through_constants_holding_closures_and_fn_refs()
     let file = spock_syntax::parse(&ok_src).expect("parses");
     let prog = spock_types::lower(&file, "test.spock", None).expect("clean const allowed");
     prog.validate().expect("validates");
+
+    // Single capture-free closure whose top-level body is a user `match` collapses `__apply_*`
+    // without an outer constructor `Match`; `spec fn` isolation must still catch it.
+    let collapsed_spec = r#"
+        struct State { x: Bool }
+        spec fn secret(s: State) -> Bool { s.x }
+        const F: fn(State) -> Bool = fn(s: State) {
+            match s.x { true => secret(s), false => secret(s) }
+        };
+        impl State {
+            action init() -> State { State { x: false } }
+            action next(self) -> State { Self { x: F(self) } }
+        }
+        model m { init = State::init; next = State::next; }
+    "#;
+    let e = err(collapsed_spec, None);
+    assert!(e.contains("spec fn"), "collapsed match spec closure: {e}");
 }
 
 #[test]
@@ -731,6 +748,7 @@ fn any_trait_closes_let_block_container_alias_pattern_and_call_bypasses() {
         ("map index oracle", "let _ = {Secret { hidden: 0 } -> 1}[self.b]; self", "cannot appear inside"),
         ("map contains_key oracle", "let _ = {Secret { hidden: 0 } -> 1}.contains_key(self.b); self", "cannot appear inside"),
         ("seq fold", "let _ = [1].fold(self.b, fn(acc, _) { acc }); self", "cannot appear inside"),
+        ("relation reachable", "let r: Set<(Secret, Secret)> = {}; let _ = r.reachable(self.b); self", "cannot appear inside"),
         ("option map", "let _ = Some(0).map(fn(_) { self.b }); self", "cannot appear inside"),
         ("closure capture read", "let b = self.b; let f = fn() { b.hidden }; let _ = f(); State { b, out: 0 }", "is opaque"),
         ("closure return", "let f = fn() { self.b }; let _ = f(); self", "cannot appear inside"),
@@ -881,4 +899,30 @@ fn any_trait_closes_let_block_container_alias_pattern_and_call_bypasses() {
     let file = spock_syntax::parse(&helper_ok).expect("parses");
     let prog = spock_types::lower(&file, "test.spock", None).expect("valid peek_box allowed");
     prog.validate().expect("validates");
+
+    // Per-arm linear move in `match`: arm 1 moves `b` from `self`, arm 2 keeps `self` whole.
+    let match_per_arm_ok = wrap_next(
+        "match self {
+             State { b, out: 0 } => State { b, out: 1 },
+             State { out: _, .. } => self,
+         }",
+    );
+    let file = spock_syntax::parse(&match_per_arm_ok).expect("parses");
+    let prog = spock_types::lower(&file, "test.spock", None).expect("per-arm linear match allowed");
+    prog.validate().expect("validates");
+
+    // Using both the destructured `b` AND `self.b` in the same arm is still rejected.
+    let match_double_move = wrap_next(
+        "match self {
+             State { b, out: 0 } => {
+                 let (b1, _) = b.bump();
+                 let (b2, _) = self.b.bump();
+                 let _ = b1;
+                 State { b: b2, out: 1 }
+             },
+             State { out: _, .. } => self,
+         }",
+    );
+    let e = err(&match_double_move, None);
+    assert!(e.contains("use of moved value"), "match arm double move: {e}");
 }

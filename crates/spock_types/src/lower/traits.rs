@@ -74,6 +74,21 @@ pub(super) struct TraitDef<'a> {
     pub methods: HashMap<String, TraitMethodSig>,
 }
 
+/// Splits `Trait<..>=Impl` at the first `=` outside `<..>` and `(..)` nesting so range
+/// arguments like `Store<0..=2>=Mem` do not split on the range's `=`.
+fn split_top_level_eq(part: &str) -> Option<(&str, &str)> {
+    let mut depth = 0usize;
+    for (i, ch) in part.char_indices() {
+        match ch {
+            '<' | '(' => depth += 1,
+            '>' | ')' => depth = depth.saturating_sub(1),
+            '=' if depth == 0 => return Some((part[..i].trim(), part[i + 1..].trim())),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Parses an expanded model name like `ring[Net<Node, Token>=GoodNet, Disk=CrashDisk]` into
 /// `("ring", [("Net<Node, Token>", "GoodNet"), ("Disk", "CrashDisk")])`.
 pub(crate) fn parse_model_spec(spec: &str) -> (&str, Vec<(&str, &str)>) {
@@ -92,8 +107,8 @@ pub(crate) fn parse_model_spec(spec: &str) -> (&str, Vec<(&str, &str)>) {
             '>' | ')' => depth = depth.saturating_sub(1),
             ',' if depth == 0 => {
                 let part = inner[start..i].trim();
-                if let Some((tr, imp)) = part.split_once('=') {
-                    bindings.push((tr.trim(), imp.trim()));
+                if let Some((tr, imp)) = split_top_level_eq(part) {
+                    bindings.push((tr, imp));
                 }
                 start = i + 1;
             }
@@ -101,8 +116,8 @@ pub(crate) fn parse_model_spec(spec: &str) -> (&str, Vec<(&str, &str)>) {
         }
     }
     let tail = inner[start..].trim();
-    if let Some((tr, imp)) = tail.split_once('=') {
-        bindings.push((tr.trim(), imp.trim()));
+    if let Some((tr, imp)) = split_top_level_eq(tail) {
+        bindings.push((tr, imp));
     }
     (base, bindings)
 }
@@ -440,34 +455,22 @@ fn expand_models_units<'a>(units: &[Unit<'a>]) -> Vec<String> {
         let (init_expr, pinned) = resolve_model_traits(units, m, &model_map, &specs, &mut names);
         let mut used_traits = Vec::new();
         if let Some((init_unit, init_expr)) = init_expr {
-            let mut seen_structs = HashSet::new();
-            let mut seen_aliases = HashSet::new();
+            let mut collector = TraitCollector {
+                units,
+                structs: &structs,
+                names: &mut names,
+                seen_structs: HashSet::new(),
+                struct_counts: HashMap::new(),
+                seen_aliases: HashSet::new(),
+                out: &mut used_traits,
+            };
             match &init_expr.kind {
                 ast::ExprKind::Path(path) => {
                     let qpath = qualify_in_units(units, init_unit, path);
                     if let Some(&(ru, ret)) = fn_rets.get(&qpath) {
-                        collect_type_traits(
-                            units,
-                            ru,
-                            ret,
-                            &HashMap::new(),
-                            &structs,
-                            &mut names,
-                            &mut seen_structs,
-                            &mut seen_aliases,
-                            &mut used_traits,
-                        );
+                        collector.collect_type(ru, ret, &HashMap::new(), 0);
                     } else if let Some((prefix, _)) = qpath.rsplit_once("::") {
-                        collect_struct_traits(
-                            units,
-                            prefix,
-                            &[],
-                            &structs,
-                            &mut names,
-                            &mut seen_structs,
-                            &mut seen_aliases,
-                            &mut used_traits,
-                        );
+                        collector.collect_struct(prefix, &[], 0);
                     }
                 }
                 ast::ExprKind::GenericPath { path, type_args, .. } => {
@@ -475,20 +478,12 @@ fn expand_models_units<'a>(units: &[Unit<'a>]) -> Vec<String> {
                     let resolved_args: Vec<LabelId> = type_args
                         .iter()
                         .map(|a| {
-                            let written = names.intern(units, init_unit, a, &HashMap::new());
-                            names.resolve(units, written)
+                            let written =
+                                collector.names.intern(units, init_unit, a, &HashMap::new());
+                            collector.names.resolve(units, written)
                         })
                         .collect();
-                    collect_struct_traits(
-                        units,
-                        &qpath,
-                        &resolved_args,
-                        &structs,
-                        &mut names,
-                        &mut seen_structs,
-                        &mut seen_aliases,
-                        &mut used_traits,
-                    );
+                    collector.collect_struct(&qpath, &resolved_args, 0);
                 }
                 _ => {}
             }
@@ -639,170 +634,114 @@ fn resolve_model_traits<'a>(
     (init_expr, pinned)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect_struct_traits<'a>(
-    units: &[Unit<'a>],
-    name: &str,
-    struct_args: &[LabelId],
-    structs: &HashMap<String, (usize, &'a ast::StructItem)>,
-    names: &mut TypeLabels<'a>,
-    seen_structs: &mut HashSet<(String, Vec<LabelId>)>,
-    seen_aliases: &mut HashSet<String>,
-    out: &mut Vec<UsedTrait>,
-) {
-    if !seen_structs.insert((name.to_owned(), struct_args.to_vec())) {
-        return;
-    }
-    let Some(&(u_idx, s)) = structs.get(name) else { return };
-    let subst: HashMap<String, LabelId> = if s.type_params.len() == struct_args.len() {
-        s.type_params.iter().map(|p| p.text.clone()).zip(struct_args.iter().copied()).collect()
-    } else {
-        HashMap::new()
-    };
-    for f in &s.fields {
-        collect_type_traits(
-            units,
-            u_idx,
-            &f.ty,
-            &subst,
-            structs,
-            names,
-            seen_structs,
-            seen_aliases,
-            out,
-        );
-    }
+/// Bounds model-discovery struct expansion so polymorphic-recursive structs (e.g.
+/// `struct Grow<T> { next: Grow<Seq<T>> }`) terminate before lowering diagnoses them.
+const MAX_DISCOVERY_STRUCT_INSTANCES: usize = 128;
+const MAX_DISCOVERY_DEPTH: usize = 64;
+
+struct TraitCollector<'a, 'b> {
+    units: &'b [Unit<'a>],
+    structs: &'b HashMap<String, (usize, &'a ast::StructItem)>,
+    names: &'b mut TypeLabels<'a>,
+    seen_structs: HashSet<(String, Vec<LabelId>)>,
+    struct_counts: HashMap<String, usize>,
+    seen_aliases: HashSet<String>,
+    out: &'b mut Vec<UsedTrait>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect_type_traits<'a>(
-    units: &[Unit<'a>],
-    unit: usize,
-    ty: &'a TypeExpr,
-    subst: &HashMap<String, LabelId>,
-    structs: &HashMap<String, (usize, &'a ast::StructItem)>,
-    names: &mut TypeLabels<'a>,
-    seen_structs: &mut HashSet<(String, Vec<LabelId>)>,
-    seen_aliases: &mut HashSet<String>,
-    out: &mut Vec<UsedTrait>,
-) {
-    crate::grow_stack(|| match &ty.kind {
-        TypeExprKind::AnyTrait(path, args) => {
-            let base = qualify_in_units(units, unit, path);
-            let written_args: Vec<LabelId> =
-                args.iter().map(|a| names.intern(units, unit, a, subst)).collect();
-            let resolved_args: Vec<LabelId> =
-                written_args.iter().map(|&id| names.resolve(units, id)).collect();
-            let disp = names.display(&base, &written_args);
-            if !out.iter().any(|u| u.base == base && u.resolved_args == resolved_args) {
-                out.push(UsedTrait { disp, base, resolved_args });
-            }
+impl<'a> TraitCollector<'a, '_> {
+    fn collect_struct(&mut self, name: &str, struct_args: &[LabelId], depth: usize) {
+        if depth >= MAX_DISCOVERY_DEPTH {
+            return;
         }
-        TypeExprKind::Path(path, args) => {
-            if args.is_empty()
-                && path.segments.len() == 1
-                && subst.contains_key(&path.last().text)
-            {
-                return;
-            }
-            let qname = qualify_in_units(units, unit, path);
-            if let Some(&(au, target, type_params)) = names.aliases.get(&qname)
-                && type_params.len() == args.len()
-                && seen_aliases.insert(qname.clone())
-            {
-                let alias_subst: HashMap<String, LabelId> = type_params
-                    .iter()
-                    .zip(args.iter())
-                    .map(|(p, a)| (p.text.clone(), names.intern(units, unit, a, subst)))
-                    .collect();
-                collect_type_traits(
-                    units,
-                    au,
-                    target,
-                    &alias_subst,
-                    structs,
-                    names,
-                    seen_structs,
-                    seen_aliases,
-                    out,
-                );
-                seen_aliases.remove(&qname);
-            } else if structs.contains_key(&qname) {
-                let struct_args: Vec<LabelId> = args
-                    .iter()
-                    .map(|a| {
-                        let written = names.intern(units, unit, a, subst);
-                        names.resolve(units, written)
-                    })
-                    .collect();
-                collect_struct_traits(
-                    units,
-                    &qname,
-                    &struct_args,
-                    structs,
-                    names,
-                    seen_structs,
-                    seen_aliases,
-                    out,
-                );
-            }
-            for a in args {
-                collect_type_traits(
-                    units,
-                    unit,
-                    a,
-                    subst,
-                    structs,
-                    names,
-                    seen_structs,
-                    seen_aliases,
-                    out,
-                );
-            }
+        if !self.seen_structs.insert((name.to_owned(), struct_args.to_vec())) {
+            return;
         }
-        TypeExprKind::Tuple(items) => {
-            for i in items {
-                collect_type_traits(
-                    units,
-                    unit,
-                    i,
-                    subst,
-                    structs,
-                    names,
-                    seen_structs,
-                    seen_aliases,
-                    out,
-                );
-            }
+        let count = self.struct_counts.entry(name.to_owned()).or_insert(0);
+        if *count >= MAX_DISCOVERY_STRUCT_INSTANCES {
+            return;
         }
-        TypeExprKind::Range { .. } => {}
-        TypeExprKind::Fn { params, ret } => {
-            for p in params {
-                collect_type_traits(
-                    units,
-                    unit,
-                    p,
-                    subst,
-                    structs,
-                    names,
-                    seen_structs,
-                    seen_aliases,
-                    out,
-                );
-            }
-            collect_type_traits(
-                units,
-                unit,
-                ret,
-                subst,
-                structs,
-                names,
-                seen_structs,
-                seen_aliases,
-                out,
-            );
+        *count += 1;
+        let Some(&(u_idx, s)) = self.structs.get(name) else { return };
+        let subst: HashMap<String, LabelId> = if s.type_params.len() == struct_args.len() {
+            s.type_params.iter().map(|p| p.text.clone()).zip(struct_args.iter().copied()).collect()
+        } else {
+            HashMap::new()
+        };
+        for f in &s.fields {
+            self.collect_type(u_idx, &f.ty, &subst, depth + 1);
         }
-    });
+    }
+
+    fn collect_type(
+        &mut self,
+        unit: usize,
+        ty: &'a TypeExpr,
+        subst: &HashMap<String, LabelId>,
+        depth: usize,
+    ) {
+        if depth >= MAX_DISCOVERY_DEPTH {
+            return;
+        }
+        crate::grow_stack(|| match &ty.kind {
+            TypeExprKind::AnyTrait(path, args) => {
+                let base = qualify_in_units(self.units, unit, path);
+                let written_args: Vec<LabelId> =
+                    args.iter().map(|a| self.names.intern(self.units, unit, a, subst)).collect();
+                let resolved_args: Vec<LabelId> =
+                    written_args.iter().map(|&id| self.names.resolve(self.units, id)).collect();
+                let disp = self.names.display(&base, &written_args);
+                if !self.out.iter().any(|u| u.base == base && u.resolved_args == resolved_args) {
+                    self.out.push(UsedTrait { disp, base, resolved_args });
+                }
+            }
+            TypeExprKind::Path(path, args) => {
+                if args.is_empty()
+                    && path.segments.len() == 1
+                    && subst.contains_key(&path.last().text)
+                {
+                    return;
+                }
+                let qname = qualify_in_units(self.units, unit, path);
+                if let Some(&(au, target, type_params)) = self.names.aliases.get(&qname)
+                    && type_params.len() == args.len()
+                    && self.seen_aliases.insert(qname.clone())
+                {
+                    let alias_subst: HashMap<String, LabelId> = type_params
+                        .iter()
+                        .zip(args.iter())
+                        .map(|(p, a)| (p.text.clone(), self.names.intern(self.units, unit, a, subst)))
+                        .collect();
+                    self.collect_type(au, target, &alias_subst, depth + 1);
+                    self.seen_aliases.remove(&qname);
+                } else if self.structs.contains_key(&qname) {
+                    let struct_args: Vec<LabelId> = args
+                        .iter()
+                        .map(|a| {
+                            let written = self.names.intern(self.units, unit, a, subst);
+                            self.names.resolve(self.units, written)
+                        })
+                        .collect();
+                    self.collect_struct(&qname, &struct_args, depth + 1);
+                }
+                for a in args {
+                    self.collect_type(unit, a, subst, depth + 1);
+                }
+            }
+            TypeExprKind::Tuple(items) => {
+                for i in items {
+                    self.collect_type(unit, i, subst, depth + 1);
+                }
+            }
+            TypeExprKind::Range { .. } => {}
+            TypeExprKind::Fn { params, ret } => {
+                for p in params {
+                    self.collect_type(unit, p, subst, depth + 1);
+                }
+                self.collect_type(unit, ret, subst, depth + 1);
+            }
+        });
+    }
 }
 
 pub(super) fn trait_impl_key(ty_key: &str, trait_key: &str, method: &str) -> String {
@@ -1795,38 +1734,6 @@ impl<'a> Lowerer<'a> {
         if self.spec_fns.is_empty() {
             return Ok(());
         }
-        fn ty_contains_def(
-            p: &ir::Program,
-            ty: Ty,
-            defs: &HashSet<TypeId>,
-            seen: &mut HashSet<Ty>,
-        ) -> bool {
-            if !seen.insert(ty) {
-                return false;
-            }
-            match p.ty(ty) {
-                Type::Set(e) | Type::Seq(e) => ty_contains_def(p, *e, defs, seen),
-                Type::Map(k, v) => {
-                    ty_contains_def(p, *k, defs, seen) || ty_contains_def(p, *v, defs, seen)
-                }
-                Type::Tuple(es) => es.iter().any(|&e| ty_contains_def(p, e, defs, seen)),
-                Type::Def(id) => {
-                    if defs.contains(id) {
-                        return true;
-                    }
-                    match &p.def(*id).kind {
-                        TypeDefKind::Struct(fields) => {
-                            fields.iter().any(|f| ty_contains_def(p, f.ty, defs, seen))
-                        }
-                        TypeDefKind::Variant(ctors) => ctors
-                            .iter()
-                            .any(|c| c.fields.iter().any(|f| ty_contains_def(p, f.ty, defs, seen))),
-                        TypeDefKind::Atoms(_) | TypeDefKind::Abstract => false,
-                    }
-                }
-                _ => false,
-            }
-        }
         let mut reaches_spec = self.spec_fns.clone();
         let mut spec_ctors: HashSet<(TypeId, u32)> = HashSet::new();
         let mut spec_consts: HashSet<ir::ConstId> = HashSet::new();
@@ -1857,17 +1764,16 @@ impl<'a> Lowerer<'a> {
                             changed = true;
                         }
                     };
-                    if let ir::ExprKind::Match { arms, .. } = &f.body.kind {
+                    if let Some(&(tid, ci)) = self.collapsed_apply_ctors.get(&id) {
+                        check_arm(tid, ci, &f.body);
+                    } else if let ir::ExprKind::Match { scrutinee, arms } = &f.body.kind
+                        && matches!(scrutinee.kind, ir::ExprKind::Local(LocalId(0)))
+                    {
                         for (pat, arm_body) in arms {
                             if let ir::Pattern::Ctor(tid, ci, _) = pat {
                                 check_arm(*tid, *ci, arm_body);
                             }
                         }
-                    } else if let Some(fn_param) = f.locals.first()
-                        && let Type::Def(tid) = *self.program.ty(fn_param.ty)
-                    {
-                        // Single-arm 0-capture collapsed `__apply_N`: its lone constructor is `(tid, 0)`.
-                        check_arm(tid, 0, &f.body);
                     }
                     continue;
                 }
@@ -1914,7 +1820,12 @@ impl<'a> Lowerer<'a> {
                         _ => {}
                     });
                 } else if !spec_ctor_defs.is_empty()
-                    && ty_contains_def(&self.program, c.ty, &spec_ctor_defs, &mut HashSet::new())
+                    && super::ghost::ty_contains_def_in(
+                        &self.program,
+                        c.ty,
+                        &spec_ctor_defs,
+                        &mut HashSet::new(),
+                    )
                 {
                     uses_spec = true;
                 }
@@ -2386,9 +2297,10 @@ impl<'a> Lowerer<'a> {
                 self.check_step_lin(action_id, action_name, body, otherwise, state)
             }
             Step::Match { scrutinee, arms } => {
-                self.check_match_scrutinee_lin(body, scrutinee, arms.iter().map(|(p, _)| p), state)?;
+                self.check_expr_lin(body, scrutinee, LinUse::Borrow, state)?;
                 for (pat, arm) in arms {
                     let mut arm_state = state.clone();
+                    self.move_match_arm_scrutinee_lin(body, scrutinee, pat, &mut arm_state)?;
                     self.register_pattern_linearity(pat, body, &mut arm_state);
                     self.check_step_lin(action_id, action_name, body, arm, &mut arm_state)?;
                 }
@@ -2608,10 +2520,11 @@ impl<'a> Lowerer<'a> {
                 Ok(())
             }
             K::Match { scrutinee, arms } => {
-                self.check_match_scrutinee_lin(body, scrutinee, arms.iter().map(|(p, _)| p), state)?;
+                self.check_expr_lin(body, scrutinee, LinUse::Borrow, state)?;
                 let mut merged: Option<LinState> = None;
                 for (pat, arm) in arms {
                     let mut s = state.clone();
+                    self.move_match_arm_scrutinee_lin(body, scrutinee, pat, &mut s)?;
                     self.register_pattern_linearity(pat, body, &mut s);
                     self.check_expr_lin(body, arm, mode, &mut s)?;
                     match &mut merged {
@@ -2721,26 +2634,25 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    fn check_match_scrutinee_lin<'p>(
+    fn move_match_arm_scrutinee_lin(
         &self,
         body: &Body,
         scrutinee: &ir::Expr,
-        patterns: impl Iterator<Item = &'p ir::Pattern>,
+        pat: &ir::Pattern,
         state: &mut LinState,
     ) -> R<()> {
-        let pats: Vec<&ir::Pattern> = patterns.collect();
+        if !self.pattern_binds_linear(body, pat) {
+            return Ok(());
+        }
         if let ir::ExprKind::Local(id) = scrutinee.kind
             && let Type::Def(struct_id) = *self.program.ty(scrutinee.ty)
             && let Some(fields) = self.carrier_fields.get(&struct_id)
-            && pats.iter().all(|p| matches!(p, ir::Pattern::Struct(sid, _) if *sid == struct_id))
+            && let ir::Pattern::Struct(sid, subs) = pat
+            && *sid == struct_id
         {
             let lname = &body.locals[id.index()].name;
             for (fidx, fname, _) in fields {
-                let bound_here = pats.iter().any(|p| {
-                    matches!(p, ir::Pattern::Struct(_, subs)
-                        if subs.get(*fidx as usize).is_some_and(|s| self.pattern_binds_linear(body, s)))
-                });
-                if bound_here {
+                if subs.get(*fidx as usize).is_some_and(|s| self.pattern_binds_linear(body, s)) {
                     self.use_key(
                         LinKey::Field(id, *fidx),
                         &format!("{lname}.{fname}"),
@@ -2752,13 +2664,7 @@ impl<'a> Lowerer<'a> {
             }
             return Ok(());
         }
-        let moves = pats.iter().any(|p| self.pattern_binds_linear(body, p));
-        self.check_expr_lin(
-            body,
-            scrutinee,
-            if moves { LinUse::Move } else { LinUse::Borrow },
-            state,
-        )
+        self.check_expr_lin(body, scrutinee, LinUse::Move, state)
     }
 
     /// Populates `Program::{traits, opaque_fields, total_actions}` after lowering and recursion

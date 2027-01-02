@@ -921,7 +921,7 @@ fn match_arms_must_be_non_empty_and_exhaustive() {
         "non-exhaustive step match must be rejected"
     );
 
-    // Regression for T27: non-exhaustive match on a recursive variant must terminate and fail.
+    // Non-exhaustive match on a recursive variant must terminate and fail.
     let mut rec = lost_update();
     let int_ty = rec.intern(Type::Int);
     let list_id = TypeId(rec.types.len() as u32);
