@@ -512,9 +512,9 @@ fn truncated_isomorphic_prefixes_note_while_staying_unknown() {
 
 #[test]
 fn implicit_type_ok_distinguishes_failing_and_passing_sides() {
-    // Regression for T19 (+ T17 end-to-end): a side failing TypeOK must report `Differs`
-    // against a passing side, both when range bounds match (`TypeOK(State.x: 0..=1)`) and
-    // when bounds differ (`0..=1` vs `0..=2` or `Int` via aggregate `TypeOK`).
+    // A side failing TypeOK must report `Differs` against a passing side, both when range
+    // bounds match (`TypeOK(State.x: 0..=1)`) and when bounds differ (`0..=1` vs `0..=2` or `Int`
+    // via aggregate `TypeOK`).
     let fail_same = r#"
         struct State { x: 0..=1 }
         impl State {
@@ -578,7 +578,7 @@ fn implicit_type_ok_distinguishes_failing_and_passing_sides() {
     assert_eq!(r_ok.verdict, Verdict::Identical);
     assert!(r_ok.properties.is_empty());
 
-    // End-to-end T17 + T19: range-keyed map overflow vs in-range update reports `Differs`.
+    // Range-keyed map overflow vs in-range update reports `Differs`.
     let map_fail = r#"
         struct State { m: Map<0..=1, Int> }
         impl State {
@@ -610,11 +610,42 @@ fn implicit_type_ok_distinguishes_failing_and_passing_sides() {
             side: "b".into()
         })
     );
+
+    // A user-declared free invariant named `TypeOK` must NOT be overwritten by the implicit
+    // range-check aggregate row (identical 1-state graphs, user `TypeOK` fails on A, passes on B).
+    let user_typeok_a = r#"
+        struct State { x: Int }
+        fn TypeOK(s: State) -> Bool { false }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action next(self) -> State { self }
+        }
+        model m { init = State::init; next = State::next; invariants = [TypeOK]; deadlock = false; }
+    "#;
+    let user_typeok_b = user_typeok_a.replace("false", "true");
+    let r_user = &diff_spock_strs(user_typeok_a, &user_typeok_b, &DiffOptions::default())[0];
+    assert_eq!(
+        r_user.verdict,
+        Verdict::Differs,
+        "user TypeOK invariant must distinguish A vs B: {r_user:?}"
+    );
+    assert_eq!(
+        r_user.witness,
+        Some(Witness::Property { formula: "TypeOK".into(), side: "b".into() })
+    );
+    assert!(
+        r_user.properties.iter().any(|p| p.name == "TypeOK"
+            && p.kind == "invariant"
+            && p.a == PropertyStatus::Fail
+            && p.b == PropertyStatus::Pass),
+        "user TypeOK row missing or overwritten: {:?}",
+        r_user.properties
+    );
 }
 
 #[test]
 fn inductive_invariants_and_temporal_recheck_outcomes_are_sound() {
-    // Regression for T20: `model.inductive` must be reported and compared in `spock diff`,
+    // `model.inductive` must be reported and compared in `spock diff`,
     // cleared during isolated temporal property rechecks, and temporal rechecks must never
     // attribute an unrelated `TypeOK` violation to the temporal property under test.
     let ind_a = r#"
@@ -733,7 +764,7 @@ fn inductive_invariants_and_temporal_recheck_outcomes_are_sound() {
 
 #[test]
 fn terminal_states_never_equate_to_unintended_deadlocks() {
-    // Regression for T22: a valid `terminal` sink (`deadlocks == 0`) and an unintended deadlock
+    // A valid `terminal` sink (`deadlocks == 0`) and an unintended deadlock
     // sink (`deadlocks == 1`) share identical transitions and labels, yet MUST report `Differs`
     // (never `Bisimilar` or `Identical`), and swapped terminal vs deadlock positions with equal
     // aggregate `deadlocks == 1` must also be rejected by isomorphism, bisimulation, and simulation.
@@ -801,7 +832,7 @@ fn terminal_states_never_equate_to_unintended_deadlocks() {
 
 #[test]
 fn symmetry_and_view_reductions_do_not_fabricate_self_loops_or_false_diffs() {
-    // Regression for T23: `spock diff` must ignore explicit `symmetry` and `view` reductions
+    // `spock diff` must ignore explicit `symmetry` and `view` reductions
     // during exploration so `view` cannot fabricate self-loops or collapse distinct behaviors
     // and `symmetry` cannot drop symmetric states into bogus trace witnesses.
     let view_a = r#"
@@ -923,7 +954,7 @@ fn symmetry_and_view_reductions_do_not_fabricate_self_loops_or_false_diffs() {
 
 #[test]
 fn probabilistic_models_refuse_flattened_lts_equivalence_while_preserving_property_diffs() {
-    // Regression for T71: DTMC, trapping MDP, and purely demonic model share identical
+    // DTMC, trapping MDP, and purely demonic model share identical
     // flattened support graphs (`0 -> {0, 1}`, `1 -> {1}`), yet differ semantically on
     // `almost_surely(eventually(done))`. Without a distinguishing declared property, `spock diff`
     // must return `Unknown` (exit 15), never `Identical` (exit 0); with the declared property it

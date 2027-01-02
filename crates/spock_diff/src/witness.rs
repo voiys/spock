@@ -45,6 +45,10 @@ pub struct PropertyVerdict {
     pub b: PropertyStatus,
 }
 
+/// Internal map key for the implicit model-level aggregate `TypeOK` check so it never
+/// overwrites a user-declared invariant or property named `TypeOK`.
+const IMPLICIT_TYPE_OK_KEY: &str = "\0TypeOK";
+
 /// Evaluates all properties declared on `prog` (assumptions, invariants, type checks, step
 /// properties, and temporal properties) using `graph` (plus exact temporal checking when
 /// needed and `!graph.truncated`).
@@ -134,7 +138,7 @@ pub fn evaluate_properties_with_workers(
     } else {
         PropertyStatus::Unknown
     };
-    out.insert("TypeOK".to_owned(), ("type".to_owned(), type_ok_status));
+    out.insert(IMPLICIT_TYPE_OK_KEY.to_owned(), ("type".to_owned(), type_ok_status));
 
     // Step properties.
     for &fn_id in &prog.model.step_properties {
@@ -218,7 +222,7 @@ pub fn compare_properties(
             if st_a == PropertyStatus::Fail || st_b == PropertyStatus::Fail {
                 any_type_failed = true;
             }
-            if name != "TypeOK"
+            if name != IMPLICIT_TYPE_OK_KEY
                 && matches!(
                     (st_a, st_b),
                     (PropertyStatus::Pass, PropertyStatus::Fail)
@@ -240,9 +244,11 @@ pub fn compare_properties(
             .map(|(k, s)| (k.as_str(), *s))
             .unwrap_or(("", PropertyStatus::Absent));
         let kind = if !kind_a.is_empty() { kind_a } else { kind_b }.to_owned();
+        let is_implicit_agg = kind == "type" && name == IMPLICIT_TYPE_OK_KEY;
+        let display_name = if is_implicit_agg { "TypeOK".to_owned() } else { name.clone() };
 
         if kind == "type" {
-            if name == "TypeOK" {
+            if is_implicit_agg {
                 if !any_type_failed || has_specific_type_witness || st_a == st_b {
                     continue;
                 }
@@ -253,15 +259,15 @@ pub fn compare_properties(
 
         let candidate = match (st_a, st_b) {
             (PropertyStatus::Pass, PropertyStatus::Fail) => {
-                Some(Witness::Property { formula: name.clone(), side: "a".to_owned() })
+                Some(Witness::Property { formula: display_name.clone(), side: "a".to_owned() })
             }
             (PropertyStatus::Fail, PropertyStatus::Pass) => {
-                Some(Witness::Property { formula: name.clone(), side: "b".to_owned() })
+                Some(Witness::Property { formula: display_name.clone(), side: "b".to_owned() })
             }
             _ => None,
         };
         if let Some(w) = candidate {
-            if name == "TypeOK" {
+            if is_implicit_agg {
                 if aggregate_type_witness.is_none() {
                     aggregate_type_witness = Some(w);
                 }
@@ -270,7 +276,7 @@ pub fn compare_properties(
             }
         }
 
-        table.push(PropertyVerdict { name: name.clone(), kind, a: st_a, b: st_b });
+        table.push(PropertyVerdict { name: display_name, kind, a: st_a, b: st_b });
     }
 
     (table, witness.or(aggregate_type_witness))
@@ -508,7 +514,7 @@ pub fn find_structural_trace_witness(
         let ul_b = reach_b.iter().copied().find(|&u| dl_b[u as usize]);
         if let (Some(u), None) = (ul_a, ul_b) {
             let path = reconstruct_step_path(u, &parents_a);
-            if verify_path_in(a, &path) && dl_a[u as usize] {
+            if verify_path_in(a, &path) {
                 return Some(Witness::Trace {
                     side: "a".to_owned(),
                     trace: format_trace(prog_a, a, &path),
@@ -517,7 +523,7 @@ pub fn find_structural_trace_witness(
         }
         if let (None, Some(v)) = (ul_a, ul_b) {
             let path = reconstruct_step_path(v, &parents_b);
-            if verify_path_in(b, &path) && dl_b[v as usize] {
+            if verify_path_in(b, &path) {
                 return Some(Witness::Trace {
                     side: "b".to_owned(),
                     trace: format_trace(prog_b, b, &path),

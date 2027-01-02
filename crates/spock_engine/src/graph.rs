@@ -265,11 +265,6 @@ impl ExploredGraph {
         mask
     }
 
-    /// Whether state `id` is recorded as an unintended deadlock state.
-    pub fn is_deadlock_state(&self, id: usize) -> bool {
-        u32::try_from(id).is_ok_and(|u| self.deadlock_states.binary_search(&u).is_ok())
-    }
-
     /// Number of distinct reachable states in the explored graph.
     pub fn state_count(&self) -> usize {
         self.state_depth.len()
@@ -2618,12 +2613,40 @@ fn explore_here_with_hash(
     explore_here_with_hash_stats(program, options, hash_fn).map(|(graph, _)| graph)
 }
 
+fn program_has_random_draw(program: &Program) -> bool {
+    let mut visited = vec![false; program.actions.len()];
+    let mut stack = vec![program.model.next];
+    while let Some(aid) = stack.pop() {
+        let idx = aid.index();
+        if idx >= visited.len() || visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        let mut found = false;
+        program.actions[idx].body.visit(
+            &mut |_| {},
+            &mut |callee| stack.push(callee),
+        );
+        for node in program.actions[idx].body.nodes() {
+            if matches!(node, spock_ir::Step::Random { .. }) {
+                found = true;
+                break;
+            }
+        }
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
 fn explore_here_with_hash_stats(
     program: &Program,
     options: &GraphOptions,
     hash_fn: impl Fn(&[Word]) -> u64 + Sync,
 ) -> Result<(ExploredGraph, bool), String> {
-    let is_probabilistic = program.probability_model()?;
+    let is_probabilistic =
+        program.probability_model().unwrap_or_else(|_| program_has_random_draw(program));
     let started = Instant::now();
     let max_workers = threads::workers(options.workers);
     let store_writers = if max_workers > 1 { max_workers + 1 } else { 1 };
