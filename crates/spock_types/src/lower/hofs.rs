@@ -833,7 +833,7 @@ impl<'a> Lowerer<'a> {
                     );
                 };
                 let (b2, c) = self.expect_pair_elem(rhs_elem, "join", arg.value.span)?;
-                self.expect_ty(b2, b_ty, arg.value.span)?;
+                let common = self.join_rel_node(b_ty, b2, arg.value.span)?;
                 let out_elem = self.intern(Type::Tuple(vec![a, c]));
                 let out_ty = self.intern(Type::Set(out_elem));
                 let p = b.fresh("__rel_p", elem, span);
@@ -844,13 +844,8 @@ impl<'a> Lowerer<'a> {
                 let p1 = self.mk(K::Component(Box::new(p_ref), 1), b_ty, span);
                 let q0 = self.mk(K::Component(Box::new(q_ref.clone()), 0), b2, span);
                 let q1 = self.mk(K::Component(Box::new(q_ref), 1), c, span);
-                let (p1, q0) = if self.needs_coerce(q0.ty, p1.ty) || self.needs_coerce(p1.ty, q0.ty)
-                {
-                    let common = self.erase(p1.ty);
-                    (self.coerce_expr(b, p1, common), self.coerce_expr(b, q0, common))
-                } else {
-                    (p1, q0)
-                };
+                let (p1, q0) =
+                    (self.coerce_expr(b, p1, common), self.coerce_expr(b, q0, common));
                 let cond = self.mk(K::Binary(BinOp::Eq, Box::new(p1), Box::new(q0)), bool_ty, span);
                 let pair = self.mk(K::Tuple(vec![p0, q1]), out_elem, span);
                 Ok(Some(self.mk(
@@ -868,58 +863,71 @@ impl<'a> Lowerer<'a> {
                     return err(span, "`closure` takes no arguments");
                 }
                 let (a, b_ty) = self.expect_pair_elem(elem, "closure", method.span)?;
-                self.expect_ty(b_ty, a, method.span)?;
-                let rel_ty = recv.ty;
-                let helper = self.intern_rel_closure_fn(a, elem, rel_ty, span);
-                Ok(Some(self.mk(K::Call(helper, vec![recv]), rel_ty, span)))
+                let node = self.join_rel_node(a, b_ty, method.span)?;
+                let uniform_pair = self.intern(Type::Tuple(vec![node, node]));
+                let uniform_rel = self.intern(Type::Set(uniform_pair));
+                let recv = self.coerce_expr(b, recv, uniform_rel);
+                let helper = self.intern_rel_closure_fn(node, uniform_pair, uniform_rel, span);
+                Ok(Some(self.mk(K::Call(helper, vec![recv]), uniform_rel, span)))
             }
             "rclosure" => {
                 let (a, b_ty) = self.expect_pair_elem(elem, "rclosure", method.span)?;
-                self.expect_ty(b_ty, a, method.span)?;
-                let set_a = self.intern(Type::Set(a));
-                let mut lowered = self.call_args(b, args, &[set_a], "rclosure", span)?;
+                let node = self.join_rel_node(a, b_ty, method.span)?;
+                let uniform_pair = self.intern(Type::Tuple(vec![node, node]));
+                let uniform_rel = self.intern(Type::Set(uniform_pair));
+                let set_node = self.intern(Type::Set(node));
+                let mut lowered = self.call_args(b, args, &[set_node], "rclosure", span)?;
                 let nodes = lowered.pop().expect("nodes arg");
-                let rel_ty = recv.ty;
-                let helper = self.intern_rel_closure_fn(a, elem, rel_ty, span);
-                let tc = self.mk(K::Call(helper, vec![recv]), rel_ty, span);
-                let n = b.fresh("__rel_n", a, span);
-                let n_ref = self.mk(K::Local(n), a, span);
+                let recv = self.coerce_expr(b, recv, uniform_rel);
+                let helper = self.intern_rel_closure_fn(node, uniform_pair, uniform_rel, span);
+                let tc = self.mk(K::Call(helper, vec![recv]), uniform_rel, span);
+                let n = b.fresh("__rel_n", node, span);
+                let n_ref = self.mk(K::Local(n), node, span);
                 let diag = self.mk(
                     K::SetOf {
-                        value: Box::new(self.mk(K::Tuple(vec![n_ref.clone(), n_ref]), elem, span)),
+                        value: Box::new(self.mk(
+                            K::Tuple(vec![n_ref.clone(), n_ref]),
+                            uniform_pair,
+                            span,
+                        )),
                         binders: vec![(n, ir::Domain::Set(nodes))],
                         filter: None,
                     },
-                    rel_ty,
+                    uniform_rel,
                     span,
                 );
                 Ok(Some(self.mk(
                     K::Binary(BinOp::Union, Box::new(diag), Box::new(tc)),
-                    rel_ty,
+                    uniform_rel,
                     span,
                 )))
             }
             "reachable" => {
                 let (a, b_ty) = self.expect_pair_elem(elem, "reachable", method.span)?;
-                self.expect_ty(b_ty, a, method.span)?;
+                let node = self.join_rel_node(a, b_ty, method.span)?;
+                let uniform_pair = self.intern(Type::Tuple(vec![node, node]));
+                let uniform_rel = self.intern(Type::Set(uniform_pair));
+                let set_node = self.intern(Type::Set(node));
                 self.positional(args)?;
                 let [arg] = args else {
                     return err(span, "`reachable` takes one starting node or set of nodes");
                 };
-                let set_a = self.intern(Type::Set(a));
                 let expected_start =
                     matches!(&arg.value.kind, ast::ExprKind::Set(xs) if xs.is_empty())
-                        .then_some(set_a);
+                        .then_some(set_node);
                 let start_ir = self.expr(b, &arg.value, expected_start)?;
-                let frontier = if self.compatible(start_ir.ty, set_a) {
-                    self.coerce_expr(b, start_ir, set_a)
+                let frontier = if self.compatible(start_ir.ty, set_node) {
+                    self.coerce_expr(b, start_ir, set_node)
                 } else {
-                    self.expect_ty(start_ir.ty, a, arg.value.span)?;
-                    let single = self.coerce_expr(b, start_ir, a);
-                    self.mk(K::Set(vec![single]), set_a, span)
+                    self.expect_ty(start_ir.ty, node, arg.value.span)?;
+                    self.reject_negative_nat(&start_ir, node, arg.value.span)?;
+                    let single = self.coerce_expr(b, start_ir, node);
+                    self.mk(K::Set(vec![single]), set_node, span)
                 };
-                let helper = self.intern_rel_reachable_fn(a, elem, recv.ty, set_a, span);
-                Ok(Some(self.mk(K::Call(helper, vec![recv, frontier]), set_a, span)))
+                let recv = self.coerce_expr(b, recv, uniform_rel);
+                let helper =
+                    self.intern_rel_reachable_fn(node, uniform_pair, uniform_rel, set_node, span);
+                Ok(Some(self.mk(K::Call(helper, vec![recv, frontier]), set_node, span)))
             }
             _ => Ok(None),
         }
@@ -1564,6 +1572,13 @@ impl<'a> Lowerer<'a> {
         });
         self.helper_fns.insert(key, id);
         id
+    }
+
+    fn join_rel_node(&mut self, a: Ty, b: Ty, span: Span) -> R<Ty> {
+        match self.join_ty(a, b) {
+            Some(node) => Ok(node),
+            None => err(span, format!("expected {}, found {}", self.show(a), self.show(b))),
+        }
     }
 
     /// Iterative-squaring transitive closure `fn $rel_closure(acc: Set<(A, A)>) -> Set<(A, A)>`:

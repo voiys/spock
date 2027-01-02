@@ -1754,3 +1754,69 @@ fn record_label_indexing_joins_and_coerces_heterogeneous_fields() {
         .contains("can't be indexed")
     );
 }
+
+#[test]
+fn relational_closure_rclosure_reachable_and_join_coerce_heterogeneous_nodes() {
+    // Regression for T26: heterogeneous relation pairs `(Nat, Int)` and `(Option<Int>, Option<0..=1>)`
+    // must join and coerce both endpoints into a uniform node type so `Nat` checks emit `ToNat`
+    // and `Option` TypeIds never mismatch at runtime.
+    let src_nat = r#"
+        struct State { r: Set<(Nat, Int)> }
+        impl State {
+            action init() -> State { State { r: {(0, -5)} } }
+            action next(self) -> State { self }
+            fn reach_nat(self) -> Set<Nat> { self.r.reachable(0) }
+            fn reach_int(self) -> Set<Int> { self.r.reachable(0) }
+        }
+        model m { init = State::init; next = State::next; }
+    "#;
+    let prog = load("rel_nat.spock", src_nat, Some("m")).expect("valid");
+    assert_eq!(prog.validate(), Ok(()));
+    let has_to_nat = |name: &str| {
+        let f = prog.fns.iter().find(|f| f.name == name).expect("fn");
+        let mut found = false;
+        f.body.visit(&mut |e| {
+            if matches!(e.kind, spock_ir::ExprKind::Builtin(spock_ir::Builtin::ToNat, _)) {
+                found = true;
+            }
+        });
+        found
+    };
+    assert!(has_to_nat("State::reach_nat"), "Set<Nat> target must emit ToNat coercion");
+    assert!(!has_to_nat("State::reach_int"), "Set<Int> target must not emit ToNat");
+
+    let src_opt = r#"
+        struct State {
+            r: Set<(Option<Int>, Option<0..=1>)>,
+            s: Set<(Option<0..=1>, Option<Int>)>,
+        }
+        impl State {
+            action init() -> State {
+                State { r: {(Some(0), Some(1))}, s: {(Some(1), Some(0))} }
+            }
+            action next(self) -> State { self }
+            fn c(self) -> Set<(Option<Int>, Option<Int>)> { self.r.closure() }
+            fn rc(self) -> Set<(Option<Int>, Option<Int>)> { self.r.rclosure({Some(0)}) }
+            fn rch(self) -> Set<Option<Int>> { self.r.reachable(Some(0)) }
+            fn j(self) -> Set<(Option<Int>, Option<Int>)> { self.r.join(self.s) }
+        }
+        model m { init = State::init; next = State::next; }
+    "#;
+    let prog_opt = load("rel_opt.spock", src_opt, Some("m")).expect("valid option relation");
+    assert_eq!(prog_opt.validate(), Ok(()));
+
+    assert!(
+        error(
+            "impl State { fn bad(self, r: Set<(Int, Bool)>) -> Set<(Int, Bool)> { r.closure() } }",
+            "",
+        )
+        .contains("expected")
+    );
+    assert!(
+        error(
+            "impl State { fn bad(self, r: Set<(Seq<Option<Int>>, Seq<Option<0..=1>>)>) -> Set<(Seq<Option<Int>>, Seq<Option<Int>>)> { r.closure() } }",
+            "",
+        )
+        .contains("expected")
+    );
+}
