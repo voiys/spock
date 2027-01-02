@@ -94,10 +94,31 @@ pub fn evaluate_properties_with_workers(
         out.insert(name, ("invariant".to_owned(), status));
     }
 
-    // Type/range violations (only inserted when violated, since every field has an implicit TypeOK).
-    for name in graph.type_violations.keys().chain(graph.constrained_type_violations.keys()) {
-        out.insert(format!("TypeOK({name})"), ("type".to_owned(), PropertyStatus::Fail));
+    // Implicit TypeOK checks for every declared range-bearing state field plus model-level
+    // aggregate `TypeOK` (so mismatched range bounds like `0..=1` vs `0..=2` or `Int` still
+    // distinguish a failing side from a passing side).
+    for name in &graph.type_checks {
+        let status = if graph.has_type_violation(name) {
+            PropertyStatus::Fail
+        } else if complete {
+            PropertyStatus::Pass
+        } else {
+            PropertyStatus::Unknown
+        };
+        out.insert(format!("TypeOK({name})"), ("type".to_owned(), status));
     }
+    for name in graph.type_violations.keys().chain(graph.constrained_type_violations.keys()) {
+        out.entry(format!("TypeOK({name})"))
+            .or_insert_with(|| ("type".to_owned(), PropertyStatus::Fail));
+    }
+    let type_ok_status = if graph.has_any_type_violation() {
+        PropertyStatus::Fail
+    } else if complete || graph.type_checks.is_empty() {
+        PropertyStatus::Pass
+    } else {
+        PropertyStatus::Unknown
+    };
+    out.insert("TypeOK".to_owned(), ("type".to_owned(), type_ok_status));
 
     // Step properties.
     for &fn_id in &prog.model.step_properties {
@@ -159,6 +180,35 @@ pub fn compare_properties(
 
     let mut table = Vec::with_capacity(names.len());
     let mut witness: Option<Witness> = None;
+    let mut aggregate_type_witness: Option<Witness> = None;
+
+    let mut any_type_failed = false;
+    let mut has_specific_type_witness = false;
+    for &name in &names {
+        let (kind_a, st_a) = props_a
+            .get(name)
+            .map(|(k, s)| (k.as_str(), *s))
+            .unwrap_or(("", PropertyStatus::Absent));
+        let (kind_b, st_b) = props_b
+            .get(name)
+            .map(|(k, s)| (k.as_str(), *s))
+            .unwrap_or(("", PropertyStatus::Absent));
+        let kind = if !kind_a.is_empty() { kind_a } else { kind_b };
+        if kind == "type" {
+            if st_a == PropertyStatus::Fail || st_b == PropertyStatus::Fail {
+                any_type_failed = true;
+            }
+            if name != "TypeOK"
+                && matches!(
+                    (st_a, st_b),
+                    (PropertyStatus::Pass, PropertyStatus::Fail)
+                        | (PropertyStatus::Fail, PropertyStatus::Pass)
+                )
+            {
+                has_specific_type_witness = true;
+            }
+        }
+    }
 
     for name in names {
         let (kind_a, st_a) = props_a
@@ -171,24 +221,39 @@ pub fn compare_properties(
             .unwrap_or(("", PropertyStatus::Absent));
         let kind = if !kind_a.is_empty() { kind_a } else { kind_b }.to_owned();
 
-        if witness.is_none() {
-            match (st_a, st_b) {
-                (PropertyStatus::Pass, PropertyStatus::Fail) => {
-                    witness =
-                        Some(Witness::Property { formula: name.clone(), side: "a".to_owned() });
+        if kind == "type" {
+            if name == "TypeOK" {
+                if !any_type_failed || has_specific_type_witness || st_a == st_b {
+                    continue;
                 }
-                (PropertyStatus::Fail, PropertyStatus::Pass) => {
-                    witness =
-                        Some(Witness::Property { formula: name.clone(), side: "b".to_owned() });
+            } else if st_a != PropertyStatus::Fail && st_b != PropertyStatus::Fail {
+                continue;
+            }
+        }
+
+        let candidate = match (st_a, st_b) {
+            (PropertyStatus::Pass, PropertyStatus::Fail) => {
+                Some(Witness::Property { formula: name.clone(), side: "a".to_owned() })
+            }
+            (PropertyStatus::Fail, PropertyStatus::Pass) => {
+                Some(Witness::Property { formula: name.clone(), side: "b".to_owned() })
+            }
+            _ => None,
+        };
+        if let Some(w) = candidate {
+            if name == "TypeOK" {
+                if aggregate_type_witness.is_none() {
+                    aggregate_type_witness = Some(w);
                 }
-                _ => {}
+            } else if witness.is_none() {
+                witness = Some(w);
             }
         }
 
         table.push(PropertyVerdict { name: name.clone(), kind, a: st_a, b: st_b });
     }
 
-    (table, witness)
+    (table, witness.or(aggregate_type_witness))
 }
 
 /// Maximum trace length (in number of states) for which `dst` is guaranteed to contain EVERY

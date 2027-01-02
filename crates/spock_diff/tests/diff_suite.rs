@@ -509,3 +509,105 @@ fn truncated_isomorphic_prefixes_note_while_staying_unknown() {
         r.notes
     );
 }
+
+#[test]
+fn implicit_type_ok_distinguishes_failing_and_passing_sides() {
+    // Regression for T19 (+ T17 end-to-end): a side failing TypeOK must report `Differs`
+    // against a passing side, both when range bounds match (`TypeOK(State.x: 0..=1)`) and
+    // when bounds differ (`0..=1` vs `0..=2` or `Int` via aggregate `TypeOK`).
+    let fail_same = r#"
+        struct State { x: 0..=1 }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action next(self) -> State { require self.x == 0; State { x: 2 } }
+        }
+        model m { init = State::init; next = State::next; deadlock = false; }
+    "#;
+    let pass_same = r#"
+        struct State { x: 0..=1 }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action next(self) -> State { require self.x == 0; State { x: 1 } }
+        }
+        model m { init = State::init; next = State::next; deadlock = false; }
+    "#;
+    let r = &diff_spock_strs(fail_same, pass_same, &DiffOptions::default())[0];
+    assert_eq!(r.verdict, Verdict::Differs);
+    assert_eq!(
+        r.witness,
+        Some(Witness::Property { formula: "TypeOK(State.x: 0..=1)".into(), side: "b".into() })
+    );
+    assert!(r.properties.iter().any(|p| p.name == "TypeOK(State.x: 0..=1)"
+        && p.a == spock_diff::PropertyStatus::Fail
+        && p.b == spock_diff::PropertyStatus::Pass));
+
+    // Different range bounds (`0..=1` fails vs `0..=2` passes) -> aggregate `TypeOK` witness.
+    let pass_wider = r#"
+        struct State { x: 0..=2 }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action next(self) -> State { require self.x == 0; State { x: 2 } }
+        }
+        model m { init = State::init; next = State::next; deadlock = false; }
+    "#;
+    let r_wide = &diff_spock_strs(fail_same, pass_wider, &DiffOptions::default())[0];
+    assert_eq!(r_wide.verdict, Verdict::Differs);
+    assert_eq!(
+        r_wide.witness,
+        Some(Witness::Property { formula: "TypeOK".into(), side: "b".into() })
+    );
+
+    // Passing vs unbounded `Int` -> aggregate `TypeOK` witness.
+    let pass_int = r#"
+        struct State { x: Int }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action next(self) -> State { require self.x == 0; State { x: 2 } }
+        }
+        model m { init = State::init; next = State::next; deadlock = false; }
+    "#;
+    let r_int = &diff_spock_strs(fail_same, pass_int, &DiffOptions::default())[0];
+    assert_eq!(r_int.verdict, Verdict::Differs);
+    assert_eq!(
+        r_int.witness,
+        Some(Witness::Property { formula: "TypeOK".into(), side: "b".into() })
+    );
+
+    // Both passing -> no spurious TypeOK rows polluting `properties`.
+    let r_ok = &diff_spock_strs(pass_same, pass_same, &DiffOptions::default())[0];
+    assert_eq!(r_ok.verdict, Verdict::Identical);
+    assert!(r_ok.properties.is_empty());
+
+    // End-to-end T17 + T19: range-keyed map overflow vs in-range update reports `Differs`.
+    let map_fail = r#"
+        struct State { m: Map<0..=1, Int> }
+        impl State {
+            action init() -> State { State { m: {0 -> 10, 1 -> 20} } }
+            action next(self) -> State {
+                require !(2 in self.m.keys());
+                State { m: self.m.update(2, 99) }
+            }
+        }
+        model m { init = State::init; next = State::next; deadlock = false; }
+    "#;
+    let map_pass = r#"
+        struct State { m: Map<0..=1, Int> }
+        impl State {
+            action init() -> State { State { m: {0 -> 10, 1 -> 20} } }
+            action next(self) -> State {
+                require self.m[0] == 10;
+                State { m: self.m.update(0, 99) }
+            }
+        }
+        model m { init = State::init; next = State::next; deadlock = false; }
+    "#;
+    let r_map = &diff_spock_strs(map_fail, map_pass, &DiffOptions::default())[0];
+    assert_eq!(r_map.verdict, Verdict::Differs);
+    assert_eq!(
+        r_map.witness,
+        Some(Witness::Property {
+            formula: "TypeOK(State.m: Map<0..=1, Int>)".into(),
+            side: "b".into()
+        })
+    );
+}
