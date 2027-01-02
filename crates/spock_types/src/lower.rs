@@ -2246,6 +2246,56 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Commutative least-upper-bound of two compatible types (`a` and `b`) that `coerce_expr`
+    /// can widen both values into without introducing runtime narrowing or mismatched `Option`
+    /// `TypeId`s. Returns `None` if no sound common supertype exists (including mismatched
+    /// `Seq` elements or `Map` keys, which `coerce_expr` does not rewrite).
+    pub(super) fn join_ty(&mut self, a: Ty, b: Ty) -> Option<Ty> {
+        if a == b {
+            return Some(a);
+        }
+        match (self.program.ty(a).clone(), self.program.ty(b).clone()) {
+            (
+                Type::Int | Type::Range { .. } | Type::Nat,
+                Type::Int | Type::Range { .. } | Type::Nat,
+            ) => Some(self.int_ty()),
+            (Type::Def(da), Type::Def(db)) => {
+                let (Some(&ia), Some(&ib)) =
+                    (self.option_inner.get(&da), self.option_inner.get(&db))
+                else {
+                    return None;
+                };
+                let inner = self.join_ty(ia, ib)?;
+                Some(self.option(inner))
+            }
+            (Type::Set(ea), Type::Set(eb)) => {
+                let e = self.join_ty(ea, eb)?;
+                Some(self.intern(Type::Set(e)))
+            }
+            (Type::Seq(ea), Type::Seq(eb)) => {
+                let e = self.join_ty(ea, eb)?;
+                (!self.needs_coerce(ea, e) && !self.needs_coerce(eb, e))
+                    .then(|| self.intern(Type::Seq(e)))
+            }
+            (Type::Map(ka, va), Type::Map(kb, vb)) => {
+                let k = self.join_ty(ka, kb)?;
+                if self.needs_coerce(ka, k) || self.needs_coerce(kb, k) {
+                    return None;
+                }
+                let v = self.join_ty(va, vb)?;
+                Some(self.intern(Type::Map(k, v)))
+            }
+            (Type::Tuple(as_), Type::Tuple(bs)) if as_.len() == bs.len() => {
+                let mut items = Vec::with_capacity(as_.len());
+                for (x, y) in as_.into_iter().zip(bs) {
+                    items.push(self.join_ty(x, y)?);
+                }
+                Some(self.intern(Type::Tuple(items)))
+            }
+            _ => None,
+        }
+    }
+
     fn expect_ty(&self, found: Ty, want: Ty, span: Span) -> R<()> {
         if self.compatible(found, want) {
             Ok(())
@@ -2292,14 +2342,14 @@ impl<'a> Lowerer<'a> {
                 return err(at, format!("a {} can't be indexed", self.show(base.ty)));
             };
             let fty = fields[fi].ty;
-            match result {
-                None => result = Some(fty),
-                Some(prev) if self.compatible(fty, prev) => {}
-                Some(_) => {
-                    return err(at, format!("a {} can't be indexed", self.show(base.ty)));
-                }
-            }
-            selected.push((i as u32, fi as u32, ctor.fields.len()));
+            result = match result {
+                None => Some(fty),
+                Some(prev) => match self.join_ty(prev, fty) {
+                    Some(joined) => Some(joined),
+                    None => return err(at, format!("a {} can't be indexed", self.show(base.ty))),
+                },
+            };
+            selected.push((i as u32, fi as u32, fty, ctor.fields.len()));
         }
         let Some(result) = result else {
             return err(at, format!("a {} can't be indexed", self.show(base.ty)));
@@ -2308,10 +2358,14 @@ impl<'a> Lowerer<'a> {
         let record = self.mk(ir::ExprKind::Local(local), base.ty, at);
         let arms = selected
             .into_iter()
-            .map(|(ctor_index, field_index, payload)| {
+            .map(|(ctor_index, field_index, field_ty, payload)| {
                 let pat = ir::Pattern::Ctor(vid, ctor_index, vec![ir::Pattern::Wild; payload]);
-                let value =
-                    self.mk(ir::ExprKind::Field(Box::new(record.clone()), field_index), result, at);
+                let raw = self.mk(
+                    ir::ExprKind::Field(Box::new(record.clone()), field_index),
+                    field_ty,
+                    at,
+                );
+                let value = self.coerce_expr(b, raw, result);
                 (pat, value)
             })
             .collect();

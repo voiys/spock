@@ -1684,3 +1684,73 @@ fn a_record_indexes_by_a_variant_naming_its_fields() {
         .contains("can't be indexed")
     );
 }
+
+#[test]
+fn record_label_indexing_joins_and_coerces_heterogeneous_fields() {
+    // Regression for T25: indexing a struct with `(Nat, Int)` or `(Option<Int>, Option<0..=1>)`
+    // fields must compute a commutative least-upper-bound result type and coerce each field arm
+    // rather than stamping the first field's type directly onto all arms.
+    let has_to_nat = |prog: &spock_ir::Program, fn_name: &str| -> bool {
+        let f = prog.fns.iter().find(|f| f.name == fn_name).expect("fn");
+        let mut found = false;
+        f.body.visit(&mut |e| {
+            if matches!(e.kind, spock_ir::ExprKind::Builtin(spock_ir::Builtin::ToNat, _)) {
+                found = true;
+            }
+        });
+        found
+    };
+
+    for decl in ["struct Rec { a: Nat, b: Int }", "struct Rec { a: Int, b: Nat }"] {
+        let src = format!(
+            "{decl}
+             type Label = | A | B
+             struct State {{ r: Rec }}
+             impl State {{
+                 action init() -> State {{ State {{ r: Rec {{ a: 0, b: 0 }} }} }}
+                 action next(self) -> State {{ self }}
+                 fn as_nat(self, l: Label) -> Nat {{ self.r[l] }}
+                 fn as_int(self, l: Label) -> Int {{ self.r[l] }}
+             }}
+             model m {{ init = State::init; next = State::next; }}"
+        );
+        let prog = load("rec_nat.spock", &src, Some("m")).expect("valid");
+        assert_eq!(prog.validate(), Ok(()));
+        assert!(has_to_nat(&prog, "State::as_nat"), "{decl}: Nat return must emit ToNat");
+        assert!(!has_to_nat(&prog, "State::as_int"), "{decl}: Int return must not emit ToNat");
+    }
+
+    // Heterogeneous `Option<Int>` / `Option<0..=1>` in either field order must coerce both arms
+    // to `Option<Int>` so exhaustive `match` validates cleanly and never mismatches `TypeId`s.
+    for decl in [
+        "struct Rec { a: Option<Int>, b: Option<0..=1> }",
+        "struct Rec { a: Option<0..=1>, b: Option<Int> }",
+    ] {
+        let src = format!(
+            "{decl}
+             type Label = | A | B
+             struct State {{ r: Rec }}
+             impl State {{
+                 action init() -> State {{ State {{ r: Rec {{ a: Some(0), b: Some(1) }} }} }}
+                 action next(self) -> State {{ self }}
+                 fn get(self, l: Label) -> Int {{
+                     match self.r[l] {{ Some(v) => v, None => 0 }}
+                 }}
+             }}
+             model m {{ init = State::init; next = State::next; }}"
+        );
+        let prog = load("rec_opt.spock", &src, Some("m")).expect("valid option join");
+        assert_eq!(prog.validate(), Ok(()));
+    }
+
+    // Incompatible `Seq<Option<Int>>` vs `Seq<Option<0..=1>>` (uncoercible `Seq` elements) rejected.
+    assert!(
+        error(
+            "struct Rec { a: Seq<Option<Int>>, b: Seq<Option<0..=1>> }
+             type Label = | A | B
+             impl State { fn get(self, r: Rec, l: Label) -> Seq<Option<Int>> { r[l] } }",
+            "",
+        )
+        .contains("can't be indexed")
+    );
+}
