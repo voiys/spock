@@ -2578,8 +2578,8 @@ fn expr_can_fail_inner(
             }) || expr_can_fail_inner(p, body, state_ty, state_ty_id, state_locals, memo, visiting)
         }
         ExprKind::SetOf { binders, filter, value } => {
-            // Multi-binder comprehensions (or unbounded `Domain::Type` comprehensions) can
-            // exceed `MAX_ELEMENTS` even when each binder domain is small (matching `hoist.rs`).
+            // Multi-binder comprehensions or oversized `Domain::Type` comprehensions can exceed
+            // `MAX_ELEMENTS` at runtime even when individual domains look small.
             binders.len() > 1
                 || binders.iter().any(|(_, d)| match d {
                     Domain::Set(e) => expr_can_fail_inner(
@@ -2591,7 +2591,7 @@ fn expr_can_fail_inner(
                         memo,
                         visiting,
                     ),
-                    Domain::Type(_) => true,
+                    Domain::Type(ty) => domain_type_may_exceed_limit(p, *ty),
                 })
                 || filter.as_ref().is_some_and(|f| {
                     expr_can_fail_inner(p, f, state_ty, state_ty_id, state_locals, memo, visiting)
@@ -2611,7 +2611,7 @@ fn expr_can_fail_inner(
                 Domain::Set(e) => {
                     expr_can_fail_inner(p, e, state_ty, state_ty_id, state_locals, memo, visiting)
                 }
-                Domain::Type(_) => true,
+                Domain::Type(ty) => domain_type_may_exceed_limit(p, *ty),
             };
             dom_fails
                 || expr_can_fail_inner(p, value, state_ty, state_ty_id, state_locals, memo, visiting)
@@ -2661,6 +2661,113 @@ fn expr_can_fail_inner(
             res
         }
     }
+}
+
+/// Maximum collection size built by the engine (`1 << 24 = 16_777_216`).
+const MAX_BUILT_ELEMENTS: u128 = 1 << 24;
+
+/// Returns `true` if enumerating `Domain::Type(ty)` could exceed `MAX_BUILT_ELEMENTS` (or has
+/// statically unknown cardinality). Small finite types (`Bool`, atom sets, small literal ranges,
+/// and small structs/variants/tuples of them) return `false` so COI and POR keep optimizing
+/// common idioms like `{p -> 0 for p: Proc}`.
+pub fn domain_type_may_exceed_limit(p: &Program, ty: Ty) -> bool {
+    let mut visiting = HashSet::new();
+    type_cardinality_within_limit(p, ty, &mut visiting).is_none()
+}
+
+fn type_cardinality_within_limit(
+    p: &Program,
+    ty: Ty,
+    visiting: &mut HashSet<Ty>,
+) -> Option<u128> {
+    if !visiting.insert(ty) {
+        return None;
+    }
+    let res = match p.ty(ty) {
+        Type::Bool => Some(2),
+        Type::Range { lo, hi } => {
+            let lo_val = match p.consts[lo.index()].value.as_ref() {
+                Some(Expr { kind: ExprKind::Int(n), .. }) => *n as i128,
+                _ => return None,
+            };
+            let hi_val = match p.consts[hi.index()].value.as_ref() {
+                Some(Expr { kind: ExprKind::Int(n), .. }) => *n as i128,
+                _ => return None,
+            };
+            if hi_val < lo_val {
+                Some(0)
+            } else {
+                let len = (hi_val - lo_val + 1) as u128;
+                (len <= MAX_BUILT_ELEMENTS).then_some(len)
+            }
+        }
+        Type::Tuple(ts) => {
+            let mut prod: u128 = 1;
+            for &t in ts {
+                let c = type_cardinality_within_limit(p, t, visiting)?;
+                prod = prod.checked_mul(c)?;
+                if prod > MAX_BUILT_ELEMENTS {
+                    return None;
+                }
+            }
+            Some(prod)
+        }
+        Type::Set(inner) => {
+            let c = type_cardinality_within_limit(p, *inner, visiting)?;
+            if c > 24 {
+                None
+            } else {
+                let pow = 1u128 << c;
+                (pow <= MAX_BUILT_ELEMENTS).then_some(pow)
+            }
+        }
+        Type::Map(k, v) => {
+            let kc = type_cardinality_within_limit(p, *k, visiting)?;
+            let vc = type_cardinality_within_limit(p, *v, visiting)?;
+            let exp = u32::try_from(kc).ok()?;
+            let pow = vc.checked_pow(exp)?;
+            (pow <= MAX_BUILT_ELEMENTS).then_some(pow)
+        }
+        Type::Def(id) => match &p.def(*id).kind {
+            TypeDefKind::Atoms(atoms) => {
+                let len = atoms.len() as u128;
+                (len <= MAX_BUILT_ELEMENTS).then_some(len)
+            }
+            TypeDefKind::Struct(fields) => {
+                let mut prod: u128 = 1;
+                for f in fields {
+                    let c = type_cardinality_within_limit(p, f.ty, visiting)?;
+                    prod = prod.checked_mul(c)?;
+                    if prod > MAX_BUILT_ELEMENTS {
+                        return None;
+                    }
+                }
+                Some(prod)
+            }
+            TypeDefKind::Variant(ctors) => {
+                let mut sum: u128 = 0;
+                for ctor in ctors {
+                    let mut prod: u128 = 1;
+                    for f in &ctor.fields {
+                        let c = type_cardinality_within_limit(p, f.ty, visiting)?;
+                        prod = prod.checked_mul(c)?;
+                        if prod > MAX_BUILT_ELEMENTS {
+                            return None;
+                        }
+                    }
+                    sum = sum.checked_add(prod)?;
+                    if sum > MAX_BUILT_ELEMENTS {
+                        return None;
+                    }
+                }
+                Some(sum)
+            }
+            TypeDefKind::Abstract => None,
+        },
+        _ => None,
+    };
+    visiting.remove(&ty);
+    res
 }
 
 /// Returns `true` iff `e` is statically guaranteed to evaluate to an integer with `|v| <= 1_000_000`.

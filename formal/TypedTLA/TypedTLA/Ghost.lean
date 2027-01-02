@@ -757,7 +757,7 @@ theorem ghost_only_stutter_liveness_counterexample :
       · exact absurd heq hne
       · exact ⟨m + 1, by simp [StateTemporalFormula.toTemporal, Satisfies, Behavior.drop, htrue]⟩
 
-/-! ### Part 5: Sequential Record-Update Semantics & Last-Write-Wins Soundness (T14, T48, T79) -/
+/-! ### Part 5: Sequential Record-Update Semantics & Last-Write-Wins Soundness -/
 
 /-- Apply an ordered list of `(field, newVal)` updates sequentially (last-write-wins,
     matching `lower.rs` flattening + `compile.rs` sequential evaluation). -/
@@ -788,7 +788,7 @@ theorem last_write_differs_no_ghost_only_stutter {F V : Type} [DecidableEq F]
   rcases hDiff with ⟨f, hng, hne⟩
   exact hne (hall f hng)
 
-/-- **Sharpness Witness for Overwritten Visible Writes (T79):**
+/-- **Sharpness Witness for Overwritten Visible Writes:**
     An earlier visible write `(false, !s false)` followed by a restoring write `(false, s false)`
     plus a ghost flip `(true, !s true)` leaves the visible field unchanged while flipping the
     ghost bit — proving that any single-pass flag that sticks `true` on the first write

@@ -412,7 +412,7 @@ theorem coi_dead_guard_violation_counterexample :
   · intro s hr; rw [heq s hr]
   · exact ⟨true, .step (.init rfl) (Or.inl rfl), by decide⟩
 
-/-- **Fallible Dead-Write Sharpness Witness (T81):**
+/-- **Fallible Dead-Write Sharpness Witness:**
 When a dead-field RHS can fail (returning `none` for an evaluation/build-limit error), erasing
 that write violates `CoiValid.next_lift`: the projected system `M_L` has a safe self-step from
 `l = true`, whereas the concrete partial transition `nextOpt (true, false) = none` raises an

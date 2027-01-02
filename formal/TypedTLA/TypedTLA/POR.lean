@@ -891,7 +891,7 @@ theorem por_bounded_depth_unsound_counterexample :
     · rfl
     · simp [G, s11] at hle
 
-/-! ### Part 6: Error-Preserving Enabling Closure (T80) -/
+/-! ### Part 6: Error-Preserving Enabling Closure -/
 
 /-- Extended enabling closure when arms may raise a runtime error `armErr j s` (for example,
     a multi-binder comprehension exceeding `MAX_ELEMENTS` before a trailing false guard):
@@ -906,7 +906,7 @@ structure ErrorEnableClosure {S A : Type} (step : A → S → S → Prop)
     If `B` satisfies `ErrorEnableClosure` and every arm in `B` is disabled AND error-free at `s`,
     then no finite path avoiding `amp` can reach a state `s'` where any arm in `B` errors.
     Conversely, omitting a ghost-field writer `k` of an erroring arm `j ∈ B` violates `err_cl`
-    and lets POR commit `amp` and hide the error (T80). -/
+    and lets POR commit `amp` and hide the error. -/
 theorem error_enable_closure_preserves_safety {S A : Type}
     {step : A → S → S → Prop} {armErr : A → S → Prop} {amp B : A → Prop}
     (hCl : ErrorEnableClosure step armErr amp B) {s : S}

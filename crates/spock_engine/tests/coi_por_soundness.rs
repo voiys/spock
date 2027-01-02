@@ -576,8 +576,8 @@ model own { ..weak; fairness = [weakly_fair(State::next)]; }
 
 #[test]
 fn ghost_erasure_keeps_ghost_live_across_let_alias_non_self_base_and_overwritten_write() {
-    // Regressions for T14 (`let s = self`), T48 (non-`self` record update base), and
-    // T79 (flattened nested update overwriting a visible change back to `self.done`).
+    // Ghost-only stutter erasure must catch `let s = self`, non-`self` record update bases, and
+    // flattened nested updates overwriting a visible change back to `self.done`.
     // In every case, flipping `#g` forever satisfies WF(next) and violates `eventually(done)`.
     let cases = [
         (
@@ -660,7 +660,7 @@ model m {
 
 #[test]
 fn por_preserves_ghost_enabled_multi_binder_setof_build_limit_error() {
-    // Regression for T80: arm 2 evaluates a reversed-tuple 4097x4097 comprehension over ghost `#d`
+    // Arm 2 evaluates a reversed-tuple 4097x4097 comprehension over ghost `#d`
     // before a false `require`. POR must treat multi-binder `SetOf` as error-capable so `#d`'s
     // writer stays in the enabling closure and cannot be skipped by arm 1.
     let src = r#"
@@ -698,7 +698,7 @@ model m {
 
 #[test]
 fn coi_preserves_dead_field_multi_binder_setof_build_limit_error() {
-    // Regression for T81: writing an oversized multi-binder `SetOf` into a dead field must not
+    // Writing an oversized multi-binder `SetOf` into a dead field must not
     // be erased by COI because evaluating the comprehension raises a build-limit error.
     let src = r#"
 struct State { d: Set<Int>, discarded: Bool }

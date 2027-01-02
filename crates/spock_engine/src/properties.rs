@@ -210,8 +210,9 @@ pub(crate) fn lower(program: &Program) -> Result<Lowered<'_>, Error> {
         }
     }
     if !live.properties.is_empty() || branch.uses_fair_paths() || !temporal_ext.is_empty() {
+        let mut next_to = None;
         for fairness in &program.model.fairness {
-            let fair = fair(&mut lowered, fairness, &mut live.fns);
+            let fair = fair(&mut lowered, fairness, &mut live.fns, &mut next_to);
             live.fairness.push(fair);
         }
     }
@@ -264,8 +265,11 @@ impl<'a> Template<'a> {
                 return Formula::Atom { f: *f, step };
             }
             let states = if step { 2 } else { 1 };
-            let f = function(self.program, self.property, &[], formula, states);
+            let mut f = function(self.program, self.property, &[], formula, states);
             self.program.fns[f.index()].params += self.property.locals.len() as u32;
+            if step && self.program.model.view.is_some() {
+                f = wrap_step_for_view(self.program, f, &self.property.locals, self.property.span);
+            }
             self.fns.push((f, states as usize, self.property.locals.len()));
             if let Some(key) = named {
                 self.named.insert(key, f);
@@ -336,8 +340,176 @@ pub(crate) fn domain_function(
     FnId(u32::try_from(program.fns.len() - 1).expect("fewer than 2^32 functions"))
 }
 
+/// Conjoins all model state and step constraints evaluated on concrete step `(from, to)`.
+fn conjoin_constraints(
+    program: &mut Program,
+    from: usize,
+    to: usize,
+    mut cond: Expr,
+    span: Span,
+) -> Expr {
+    let state = program.intern(Type::Def(program.state));
+    let bool = program.intern(Type::Bool);
+    let local = |i: usize| Expr { kind: ExprKind::Local(LocalId(i as u32)), ty: state, span };
+    for &c in &program.model.constraints {
+        let call = Expr { kind: ExprKind::Call(c, vec![local(to)]), ty: bool, span };
+        cond = Expr {
+            kind: ExprKind::Binary(BinOp::And, Box::new(cond), Box::new(call)),
+            ty: bool,
+            span,
+        };
+    }
+    for &sc in &program.model.step_constraints {
+        let call = Expr {
+            kind: ExprKind::Call(sc, vec![local(from), local(to)]),
+            ty: bool,
+            span,
+        };
+        cond = Expr {
+            kind: ExprKind::Binary(BinOp::And, Box::new(cond), Box::new(call)),
+            ty: bool,
+            span,
+        };
+    }
+    cond
+}
+
+/// Builds `action(self, target) -> State` succeeding iff `target` is a legal, constraint-admitted
+/// concrete successor of `model.next(self)`.
+fn next_to_action(program: &mut Program, cache: &mut Option<ActionId>, span: Span) -> ActionId {
+    if let Some(id) = *cache {
+        return id;
+    }
+    let state = program.intern(Type::Def(program.state));
+    let bool = program.intern(Type::Bool);
+    let local = |i: usize| Expr { kind: ExprKind::Local(LocalId(i as u32)), ty: state, span };
+    let locals = vec![
+        Local { name: "self".to_owned(), ty: state, span },
+        Local { name: "target".to_owned(), ty: state, span },
+        Local { name: "step".to_owned(), ty: state, span },
+    ];
+    let eq = Expr {
+        kind: ExprKind::Binary(BinOp::Eq, Box::new(local(2)), Box::new(local(1))),
+        ty: bool,
+        span,
+    };
+    let cond = conjoin_constraints(program, 0, 2, eq, span);
+    let body = Step::Bind {
+        local: LocalId(2),
+        action: program.model.next,
+        args: vec![local(0)],
+        then: Box::new(Step::If {
+            cond,
+            then: Box::new(Step::Yield(local(2))),
+            otherwise: Box::new(Step::Stop),
+        }),
+    };
+    program.actions.push(Action {
+        name: "next (view legal step)".to_owned(),
+        params: 2,
+        locals,
+        body,
+        span,
+    });
+    let id = ActionId(u32::try_from(program.actions.len() - 1).expect("fewer than 2^32 actions"));
+    *cache = Some(id);
+    id
+}
+
+/// Wraps a liveness step predicate `pred(self, next, extra..)` under `model.view` so it evaluates
+/// `pred(self, step, extra..)` on concrete legal `model.next(self)` successors `step` landing in
+/// `next`'s view class, keeping step and fairness properties consistent with fairness assumptions.
+fn wrap_step_for_view(
+    program: &mut Program,
+    pred: FnId,
+    extra_locals: &[Local],
+    span: Span,
+) -> FnId {
+    let view_fn = program.model.view.expect("model has a view");
+    let state = program.intern(Type::Def(program.state));
+    let bool = program.intern(Type::Bool);
+    let view_ty = program.fns[view_fn.index()].ret;
+    let m = extra_locals.len();
+    let step_idx = 2 + m;
+    let local = |i: usize, ty: Ty| Expr { kind: ExprKind::Local(LocalId(i as u32)), ty, span };
+
+    let mut action_locals = vec![
+        Local { name: "self".to_owned(), ty: state, span },
+        Local { name: "next".to_owned(), ty: state, span },
+    ];
+    action_locals.extend(extra_locals.iter().cloned());
+    action_locals.push(Local { name: "step".to_owned(), ty: state, span });
+
+    let view_of = |i: usize| Expr {
+        kind: ExprKind::Call(view_fn, vec![local(i, state)]),
+        ty: view_ty,
+        span,
+    };
+    let view_eq = Expr {
+        kind: ExprKind::Binary(BinOp::Eq, Box::new(view_of(step_idx)), Box::new(view_of(1))),
+        ty: bool,
+        span,
+    };
+    let mut pred_args = Vec::with_capacity(2 + m);
+    pred_args.push(local(0, state));
+    pred_args.push(local(step_idx, state));
+    for (i, loc) in extra_locals.iter().enumerate() {
+        pred_args.push(local(2 + i, loc.ty));
+    }
+    let pred_call = Expr { kind: ExprKind::Call(pred, pred_args), ty: bool, span };
+    let cond = conjoin_constraints(program, 0, step_idx, view_eq, span);
+    let cond = Expr {
+        kind: ExprKind::Binary(BinOp::And, Box::new(cond), Box::new(pred_call)),
+        ty: bool,
+        span,
+    };
+    let body = Step::Bind {
+        local: LocalId(step_idx as u32),
+        action: program.model.next,
+        args: vec![local(0, state)],
+        then: Box::new(Step::If {
+            cond,
+            then: Box::new(Step::Yield(local(step_idx, state))),
+            otherwise: Box::new(Step::Stop),
+        }),
+    };
+    let base_name = program.fns[pred.index()].name.clone();
+    program.actions.push(Action {
+        name: format!("{base_name} (view step)"),
+        params: (2 + m) as u32,
+        locals: action_locals,
+        body,
+        span,
+    });
+    let action_id =
+        ActionId(u32::try_from(program.actions.len() - 1).expect("fewer than 2^32 actions"));
+
+    let mut fn_locals = vec![
+        Local { name: "self".to_owned(), ty: state, span },
+        Local { name: "next".to_owned(), ty: state, span },
+    ];
+    fn_locals.extend(extra_locals.iter().cloned());
+    let enabled_args = (0..2 + m).map(|i| local(i, fn_locals[i].ty)).collect();
+    let fn_body = Expr { kind: ExprKind::Enabled(action_id, enabled_args), ty: bool, span };
+    program.fns.push(Function {
+        name: base_name,
+        params: (2 + m) as u32,
+        locals: fn_locals,
+        ret: bool,
+        body: fn_body,
+        recursive: false,
+        span,
+    });
+    FnId(u32::try_from(program.fns.len() - 1).expect("fewer than 2^32 functions"))
+}
+
 /// Adds the predicates and domains of `fairness`.
-fn fair(program: &mut Program, fairness: &Fairness, fns: &mut Vec<(FnId, usize, usize)>) -> Fair {
+fn fair(
+    program: &mut Program,
+    fairness: &Fairness,
+    fns: &mut Vec<(FnId, usize, usize)>,
+    next_to: &mut Option<ActionId>,
+) -> Fair {
     let span = fairness.span;
     let state = program.intern(Type::Def(program.state));
     let bool = program.intern(Type::Bool);
@@ -356,7 +528,7 @@ fn fair(program: &mut Program, fairness: &Fairness, fns: &mut Vec<(FnId, usize, 
         .collect();
     // An action of the fair action's steps that change the state, or the view: from `self`,
     // or from `self` to `next`, with the binders after the states, and its successor last.
-    let action = |program: &mut Program, states: usize, what: &str| -> ActionId {
+    let mut action = |program: &mut Program, states: usize, what: &str| -> ActionId {
         let t = states + m;
         let mut locals: Vec<Local> = ["self", "next"][..states]
             .iter()
@@ -392,6 +564,23 @@ fn fair(program: &mut Program, fairness: &Fairness, fns: &mut Vec<(FnId, usize, 
                 binary(BinOp::Eq, match_target(program, t), match_target(program, 1)),
                 cond,
             );
+            // Under a model view, a fair action `A` only occurs on a view-quotient edge `(r, r')`
+            // if the concrete non-stuttering `A`-successor `step` is ALSO a legal,
+            // constraint-admitted `model.next(r)` step; otherwise an external action whose
+            // hidden fields diverge from `next` could be credited on a `next` edge.
+            if program.model.view.is_some()
+                && (fairness.action != program.model.next
+                    || !program.model.constraints.is_empty()
+                    || !program.model.step_constraints.is_empty())
+            {
+                let legal = next_to_action(program, next_to, span);
+                let is_legal = Expr {
+                    kind: ExprKind::Enabled(legal, vec![local(0, state), local(t, state)]),
+                    ty: bool,
+                    span,
+                };
+                cond = binary(BinOp::And, cond, is_legal);
+            }
         }
         let mut args = vec![local(0, state)];
         args.extend(fairness.args.iter().map(|arg| {

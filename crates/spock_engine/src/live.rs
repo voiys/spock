@@ -480,6 +480,8 @@ pub(crate) struct Lasso {
     pub name: String,
     pub states: Vec<u32>,
     pub back_to: usize,
+    /// True iff every edge in the cycle is a pure stutter (no non-stuttering graph transition).
+    pub stutters: bool,
 }
 
 /// A predicate to evaluate on every state or step: `f` with its arguments after the states.
@@ -1692,8 +1694,8 @@ impl<'v> PartSearch<'v> {
                 false
             });
         }
-        let (states, back_to) = self.product.nearest(&self.roots, &fair)?;
-        Some(Lasso { name: self.name.to_owned(), states, back_to })
+        let (states, back_to, stutters) = self.product.nearest(&self.roots, &fair)?;
+        Some(Lasso { name: self.name.to_owned(), states, back_to, stutters })
     }
 }
 
@@ -1711,7 +1713,7 @@ impl Plan {
             && automaton.accepting.iter().all(|set| set[q as usize])
             && automaton.stutters(values, s, q)
         {
-            Some(Lasso { name: part.name.clone(), states: vec![s], back_to: 0 })
+            Some(Lasso { name: part.name.clone(), states: vec![s], back_to: 0, stutters: true })
         } else {
             None
         }
@@ -1727,7 +1729,7 @@ impl Plan {
 }
 
 impl Automaton {
-    /// The only graph step back to the same state is the implicit stutter.
+    /// Whether `q` can take an implicit stutter edge at graph state `s`.
     fn stutters(&self, values: &Values<'_>, s: u32, q: u32) -> bool {
         self.next[q as usize].contains(&q)
             && self.labels[q as usize].iter().all(|l| values.literal(l, s, STUTTER))
@@ -2082,8 +2084,8 @@ impl<'v> Product<'v> {
         cycle && self.automaton.accepting.iter().all(|set| component.iter().any(|n| set[q(n)]))
     }
 
-    /// Whether expanded node `n` is one of its successors. The graph has no steps from a state
-    /// to itself but the stutter, so only a stutter to the same automaton state can be.
+    /// Whether expanded node `n` is one of its own successors (via an implicit stutter or, under
+    /// a model view, an explicit non-stuttering self-edge).
     fn loops(&self, n: u32) -> bool {
         if let Some(kept) = &self.kept {
             return kept.of(n).iter().any(|(m, _)| *m == n);
@@ -2097,7 +2099,7 @@ impl<'v> Product<'v> {
 
     /// The lasso to the fair component nearest `roots`, if any. Tarjan's algorithm finds the
     /// components farthest from the roots first, so this looks at all.
-    fn nearest(&self, roots: &[u32], fair: &[FairCycle]) -> Option<(Vec<u32>, usize)> {
+    fn nearest(&self, roots: &[u32], fair: &[FairCycle]) -> Option<(Vec<u32>, usize, bool)> {
         let of: HashMap<u32, usize> = fair
             .iter()
             .enumerate()
@@ -2283,7 +2285,7 @@ impl<'v> Product<'v> {
     /// acceptance set and satisfies every fairness clause without forcing witnesses that the
     /// cycle already satisfies, as graph states without stutters, and the index the last steps
     /// back to.
-    fn lasso(&self, prefix: &[u32], component: &[u32]) -> (Vec<u32>, usize) {
+    fn lasso(&self, prefix: &[u32], component: &[u32]) -> (Vec<u32>, usize, bool) {
         let entry = *prefix.last().expect("a path to the component");
         let mut cycle_nodes = vec![entry];
         let mut cycle_edges: Vec<(u32, u32, u32)> = Vec::new();
@@ -2381,7 +2383,9 @@ impl<'v> Product<'v> {
         if states.len() - 1 > back_to && states.last() == Some(&states[back_to]) {
             states.pop();
         }
-        shortest(&mut states, back_to)
+        let stutters = cycle_edges.iter().all(|&(_, _, e)| e == STUTTER);
+        let (states, back_to) = shortest(&mut states, back_to);
+        (states, back_to, stutters)
     }
 
     /// Shortest non-empty walk inside sorted `component` starting at `from` and ending with

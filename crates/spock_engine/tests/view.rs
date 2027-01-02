@@ -128,28 +128,38 @@ fn view_supports_liveness_on_view_quotient() {
 
 #[test]
 fn view_liveness_keeps_changing_self_edge_under_weak_fairness() {
-    // Regression for T12: `b` toggles forever while `view` returns constant `false`.
-    // Every step changes `b`, so `WF(next)` holds on the cycle and `eventually(false)` MUST fail.
+    // `b` toggles forever while `view` returns constant `false`.
+    // Every step changes `b`, so `WF(next)` holds on the cycle and `eventually(false)` MUST fail
+    // with a looping counterexample (`Ending::Back`), not `Ending::Stutters`.
     let body = "struct State { b: Bool }
     impl State {
         action init() -> State { State { b: false } }
         action next(self) -> State { State { b: !self.b } }
         fn key(self) -> Bool { false }
         fn progress() -> Temporal { eventually(fn(s: State) { false }) }
+        fn wf_prop() -> Temporal { weakly_fair(State::next) }
     }";
     let model = "init = State::init; next = State::next; view = State::key; fairness = [weakly_fair(State::next)]; properties = [State::progress];";
     let report = check_both(&spec(body, model));
     assert!(
-        matches!(&report.outcome, Outcome::TemporalViolated { name, .. } if name == "State::progress"),
-        "expected State::progress violation under view self-edge, got {:?}",
+        matches!(
+            &report.outcome,
+            Outcome::TemporalViolated { name, ending: spock_engine::Ending::Back { .. }, .. }
+                if name == "State::progress"
+        ),
+        "expected State::progress violation with Ending::Back under view self-edge, got {:?}",
         report.outcome
     );
     assert_eq!(report.distinct, 1);
+
+    // Fairness assumption and fairness property must agree under a constant view.
+    let self_consistent = "init = State::init; next = State::next; view = State::key; fairness = [weakly_fair(State::next)]; properties = [State::wf_prop];";
+    assert_eq!(counts(&check_both(&spec(body, self_consistent))), (1, 1));
 }
 
 #[test]
 fn view_liveness_matches_fair_action_target_modulo_view() {
-    // Regression for T13: `x` alternates false <-> true forever; `view` is `self.x`.
+    // `x` alternates false <-> true forever; `view` is `self.x`.
     // Representative of `x=false` is `(false, false)` while `back((true, true))` produces `(false, true)`.
     // Matching `back` modulo `view` preserves the strongly fair alternating cycle violating `<>[]!x`.
     let body = "struct State { x: Bool, b: Bool }
@@ -173,4 +183,21 @@ fn view_liveness_matches_fair_action_target_modulo_view() {
         report.outcome
     );
     assert_eq!(report.distinct, 2);
+}
+
+#[test]
+fn view_liveness_does_not_credit_external_action_not_in_next() {
+    // `next` toggles `x` with `#g = false`, while `ack` toggles `x` with `#g = true`.
+    // Under `view = self.x`, `ack` is NEVER a legal concrete `next` step, so `WF(ack)` has no
+    // fair run and `eventually(false)` holds vacuously (matching exact unviewed semantics).
+    let body = "struct State { x: Bool, #g: Bool }
+    impl State {
+        action init() -> State { State { x: false, #g: false } }
+        action next(self) -> State { State { x: !self.x, #g: false } }
+        action ack(self) -> State { State { x: !self.x, #g: true } }
+        fn key(self) -> Bool { self.x }
+        fn progress() -> Temporal { eventually(fn(s: State) { false }) }
+    }";
+    let model = "init = State::init; next = State::next; view = State::key; fairness = [weakly_fair(State::ack)]; properties = [State::progress];";
+    assert_eq!(counts(&check_both(&spec(body, model))), (2, 2));
 }

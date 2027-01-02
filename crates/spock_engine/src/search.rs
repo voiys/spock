@@ -2720,7 +2720,7 @@ impl Search<'_, '_> {
         }
         let last = *states.last().expect("a state");
         let ending = match lasso.back_to {
-            to if to + 1 == states.len() => Ending::Stutters,
+            to if to + 1 == states.len() && lasso.stutters => Ending::Stutters,
             to => Ending::Back { to, step: self.step_into(last, states[to]) },
         };
         (Outcome::TemporalViolated { name: lasso.name, trace, ending }, checked)

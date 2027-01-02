@@ -3289,7 +3289,7 @@ fn guarantees_changes_within_a_row_share_one_witness() {
 
 #[test]
 fn extended_temporal_rejects_state_and_step_constraints() {
-    // Regression for T68: `guarantees`, `exists_var`, and `forall_var` must reject models with
+    // `guarantees`, `exists_var`, and `forall_var` must reject models with
     // `constraints` or `step_constraints` instead of silently passing on the truncated graph.
     let src = r#"
         struct State { x: Int }
