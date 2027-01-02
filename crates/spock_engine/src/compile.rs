@@ -6246,7 +6246,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         };
         let mut base_ok = true;
         base_expr.visit(&mut |n| {
-            if matches!(n.kind, ExprKind::Call(cf, _) if cf == f)
+            if matches!(n.kind, ExprKind::Call(cf, _) if cf == f || self.reaches_recursive(cf))
+                || matches!(n.kind, ExprKind::Enabled(..))
                 || matches!(n.kind, ExprKind::Local(l) if l == s_local)
             {
                 base_ok = false;
@@ -6264,11 +6265,19 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             }
             sub.set(LocalId(i as u32), Bind::Reg(r));
         }
+        // Preserve the runtime recursion limit before evaluating `base_expr`:
+        // at `|s| >= MAX_DEPTH`, the original recursion hits `MAX_DEPTH` before reaching base.
+        let s_dom = self.set_dom_of(args[s_idx].ty);
+        let len_r = self.op1_hint(Op1::Len, s_reg, s_dom);
+        let max_depth = self.konst(Word::int(crate::vm::MAX_DEPTH as i32));
+        let too_deep = self.op2(Op2::Ge, len_r, max_depth);
+        let depth_ok = self.label();
+        self.emit(Inst::Test { cond: too_deep, when: false, to: depth_ok });
+        self.fail(&format!("a recursion deeper than {} calls", crate::vm::MAX_DEPTH));
+        self.place(depth_ok);
         let base_reg = self.expr(base_expr, &mut sub)?;
         let dst = self.reg();
         self.emit(Inst::Move { dst, src: base_reg });
-        let len_r = self.reg();
-        self.emit(Inst::Op1 { op: Op1::Len, dst: len_r, a: s_reg });
         let zero = self.konst(Word::int(0));
         let empty = self.reg();
         self.emit(Inst::Op2 { op: Op2::Eq, dst: empty, a: len_r, b: zero });
@@ -6398,7 +6407,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         let mut ok = true;
         let check = |e: &Expr, ok: &mut bool| {
             e.visit(&mut |n| {
-                if matches!(n.kind, ExprKind::Call(cf, _) if cf == f)
+                if matches!(n.kind, ExprKind::Call(cf, _) if cf == f || self.reaches_recursive(cf))
+                    || matches!(n.kind, ExprKind::Enabled(..))
                     || matches!(n.kind, ExprKind::Local(l) if l == s_local)
                 {
                     *ok = false;
@@ -6674,6 +6684,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     /// `fn f(n: Int, ...) -> Seq<T> { if n <= 0 { [] } else { f(n - 1, ...).push(elem(n)) } }`
     /// into a zero-recursion `BuildStart(Seq)` + `IterRange(1..=n)` + `BuildPush` + `BuildFinish(Seq)`.
     fn try_seq_from_loop(&mut self, f: FnId, args: &[Expr], scope: &mut Scope) -> R<Option<Reg>> {
+        if self.in_fn {
+            return Ok(None);
+        }
         if args.iter().any(|a| self.state_of(a, scope).is_some()) {
             return Ok(None);
         }
@@ -6684,27 +6697,31 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         if !matches!(&empty_expr.kind, ExprKind::Seq(xs) if xs.is_empty()) {
             return Ok(None);
         }
-        // Match `n <= 0` or `0 >= n` or `n == 0`.
-        let n_idx = match &cond.kind {
-            ExprKind::Binary(BinOp::Le | BinOp::Eq, lhs, rhs)
+        // Match `n <= 0`, `0 >= n`, `n == 0`, or `0 == n`.
+        let matched = match &cond.kind {
+            ExprKind::Binary(op @ (BinOp::Le | BinOp::Eq), lhs, rhs)
                 if matches!(rhs.kind, ExprKind::Int(0)) =>
             {
                 match lhs.kind {
-                    ExprKind::Local(l) if l.index() < args.len() => Some(l.index()),
+                    ExprKind::Local(l) if l.index() < args.len() => {
+                        Some((l.index(), *op == BinOp::Eq))
+                    }
                     _ => None,
                 }
             }
-            ExprKind::Binary(BinOp::Ge | BinOp::Eq, lhs, rhs)
+            ExprKind::Binary(op @ (BinOp::Ge | BinOp::Eq), lhs, rhs)
                 if matches!(lhs.kind, ExprKind::Int(0)) =>
             {
                 match rhs.kind {
-                    ExprKind::Local(l) if l.index() < args.len() => Some(l.index()),
+                    ExprKind::Local(l) if l.index() < args.len() => {
+                        Some((l.index(), *op == BinOp::Eq))
+                    }
                     _ => None,
                 }
             }
             _ => None,
         };
-        let Some(n_idx) = n_idx else {
+        let Some((n_idx, eq_base)) = matched else {
             return Ok(None);
         };
         let n_local = LocalId(n_idx as u32);
@@ -6738,7 +6755,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         let elem_expr = &push_args[1];
         let mut elem_has_rec = false;
         elem_expr.visit(&mut |n| {
-            if matches!(n.kind, ExprKind::Call(cf, _) if cf == f) {
+            if matches!(n.kind, ExprKind::Call(cf, _) if cf == f || self.reaches_recursive(cf))
+                || matches!(n.kind, ExprKind::Enabled(..))
+            {
                 elem_has_rec = true;
             }
         });
@@ -6754,6 +6773,31 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             }
             sub.set(LocalId(i as u32), Bind::Reg(r));
         }
+        // Preserve exact divergence and overflow semantics for `n == 0` when `n < 0`:
+        // calls 1..=MAX_DEPTH evaluate `n - 1` before checking `frames.len() >= MAX_DEPTH`, so
+        // `n < i64::MIN + MAX_DEPTH` overflows first and `i64::MIN + MAX_DEPTH <= n < 0` hits MAX_DEPTH.
+        if eq_base {
+            let zero = self.konst(Word::int(0));
+            let is_neg = self.op2(Op2::Lt, n_reg, zero);
+            let non_neg = self.label();
+            self.emit(Inst::Test { cond: is_neg, when: false, to: non_neg });
+            let min_depth_w = self.heap.int(i64::MIN + crate::vm::MAX_DEPTH as i64);
+            let min_depth = self.konst(min_depth_w);
+            let overflows = self.op2(Op2::Lt, n_reg, min_depth);
+            let neg_depth = self.label();
+            self.emit(Inst::Test { cond: overflows, when: false, to: neg_depth });
+            self.fail("integer overflow");
+            self.place(neg_depth);
+            self.fail(&format!("a recursion deeper than {} calls", crate::vm::MAX_DEPTH));
+            self.place(non_neg);
+        }
+        // Preserve `MAX_DEPTH`: `f(n)` recurses down `n` calls before evaluating any `elem(k)`.
+        let max_depth = self.konst(Word::int(crate::vm::MAX_DEPTH as i32));
+        let too_deep = self.op2(Op2::Ge, n_reg, max_depth);
+        let depth_ok = self.label();
+        self.emit(Inst::Test { cond: too_deep, when: false, to: depth_ok });
+        self.fail(&format!("a recursion deeper than {} calls", crate::vm::MAX_DEPTH));
+        self.place(depth_ok);
         let b = self.builder();
         self.emit(Inst::BuildStart { b });
         let it = self.code.iters;

@@ -183,3 +183,93 @@ fn a_fold_over_max_depth_reports_the_recursion_error() {
         }
     }
 }
+
+#[test]
+fn seq_from_loop_preserves_negative_base_and_max_depth() {
+    // Regression for T77: `n == 0` base with `n < 0` must never fabricate `[]`, must preserve
+    // the exact `i64::MIN + MAX_DEPTH` overflow-vs-depth boundary, and both `n == 0` and
+    // `n <= 0` must enforce `MAX_DEPTH` at `n >= 100_000`.
+    let check_case = |src: &str, expect: &str| {
+        for backend in [Backend::MachineCode, Backend::Vm] {
+            let options = Options { workers: 1, progress: false, ..Options::default() };
+            let r = check_on(&load(src, "m"), &options, backend);
+            if expect == "ok" {
+                assert_eq!(r.outcome, Outcome::Ok, "{backend:?}: {:?}", r.outcome);
+            } else {
+                match &r.outcome {
+                    Outcome::Error { message, .. } => {
+                        assert!(message.contains(expect), "{backend:?}: expected `{expect}`, got `{message}`")
+                    }
+                    other => panic!("{backend:?}: expected error `{expect}`, got {other:?}"),
+                }
+            }
+        }
+    };
+
+    let eq_spec = |init_n: &str, elem: &str| {
+        format!(
+            "struct State {{ n: Int }}
+            fn mk(n: Int) -> Seq<Int> {{ if n == 0 {{ [] }} else {{ mk(n - 1).push({elem}) }} }}
+            impl State {{
+                action init() -> State {{ State {{ n: {init_n} }} }}
+                action next(self) -> State {{ self }}
+                fn ok(self) -> Bool {{ mk(self.n).len() == self.n }}
+            }}
+            model m {{ init = State::init; next = State::next; invariants = [State::ok]; deadlock = false; }}"
+        )
+    };
+    let le_spec = |init_n: &str, ok_expr: &str| {
+        format!(
+            "struct State {{ n: Int }}
+            fn mk(n: Int) -> Seq<Int> {{ if n <= 0 {{ [] }} else {{ mk(n - 1).push(n) }} }}
+            impl State {{
+                action init() -> State {{ State {{ n: {init_n} }} }}
+                action next(self) -> State {{ self }}
+                fn ok(self) -> Bool {{ {ok_expr} }}
+            }}
+            model m {{ init = State::init; next = State::next; invariants = [State::ok]; deadlock = false; }}"
+        )
+    };
+
+    check_case(&eq_spec("-1", "n"), "a recursion deeper than 100000 calls");
+    check_case(&eq_spec("-9223372036854775807", "n"), "integer overflow");
+    check_case(&eq_spec("-9223372036854675809", "n"), "integer overflow"); // i64::MIN + 99_999
+    check_case(&eq_spec("-9223372036854675808", "n"), "a recursion deeper than 100000 calls"); // i64::MIN + 100_000
+    check_case(&eq_spec("99999", "n"), "ok");
+    check_case(&eq_spec("100000", "1 / 0"), "a recursion deeper than 100000 calls");
+    check_case(&le_spec("-1", "mk(self.n).len() == 0"), "ok");
+    check_case(&le_spec("-9223372036854775807", "mk(self.n).len() == 0"), "ok");
+    check_case(&le_spec("100000", "mk(self.n).len() == 100000"), "a recursion deeper than 100000 calls");
+
+    // Ambient depth guard: a recursive wrapper at depth 60_000 calling mk(50_000) exceeds MAX_DEPTH.
+    let nested = r#"
+        struct State { n: Int }
+        fn mk(n: Int) -> Seq<Int> { if n <= 0 { [] } else { mk(n - 1).push(n) } }
+        fn wrap(d: Int) -> Int { if d == 0 { mk(50000).len() } else { 0 + wrap(d - 1) } }
+        impl State {
+            action init() -> State { State { n: 60000 } }
+            action next(self) -> State { self }
+            fn ok(self) -> Bool { wrap(self.n) == 50000 }
+        }
+        model m { init = State::init; next = State::next; invariants = [State::ok]; deadlock = false; }
+    "#;
+    check_case(nested, "a recursion deeper than 100000 calls");
+
+    // `try_set_extremum_fold` must also enforce MAX_DEPTH before evaluating fallible base.
+    let extremum = r#"
+        struct State { s: Set<Int> }
+        fn rmax(s: Set<Int>) -> Int {
+            if s.is_empty() { 1 / 0 } else {
+                let x = choose x in s { true };
+                if x >= rmax(s - {x}) { x } else { rmax(s - {x}) }
+            }
+        }
+        impl State {
+            action init() -> State { State { s: 0..100000 } }
+            action next(self) -> State { self }
+            fn ok(self) -> Bool { rmax(self.s) >= 0 }
+        }
+        model m { init = State::init; next = State::next; invariants = [State::ok]; deadlock = false; }
+    "#;
+    check_case(extremum, "a recursion deeper than 100000 calls");
+}

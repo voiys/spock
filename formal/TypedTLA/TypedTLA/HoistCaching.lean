@@ -595,4 +595,197 @@ theorem vm_memo_sound (body : EvalRes) (st : Val × Bool)
     | ok v => simp [evalVmMemo, hfl]
     | err => simp [evalVmMemo, hfl]
 
+/-! ### Part 6: Exact Depth & Negative-Base Equivalence for Recursion-to-Loop Lowerings (T77, T78) -/
+
+/-- Exact error class distinguishing `MAX_DEPTH`, signed `i64` overflow, and user errors. -/
+inductive RecErr where
+  | maxDepth
+  | overflow
+  | user (msg : String)
+  deriving DecidableEq, Repr
+
+/-- Reference recursive evaluator for `fn f(n) { if cond(n) { [] } else { f(n - 1).push(elem(n)) } }`
+    with call budget `budget` remaining (`budget = limit` at the top-level call, matching
+    `vm.rs::call_fn` checking `frames.len() >= MAX_DEPTH` on each nested call). -/
+def seqFromRec {α : Type} (eqBase : Bool) (minI64 : Int) (elem : Int → Except String α) :
+    Nat → Int → Except RecErr (List α)
+  | 0, _ => .error .maxDepth
+  | budget + 1, n =>
+    if (eqBase && n == 0) || (!eqBase && n ≤ 0) then
+      .ok []
+    else if n ≤ minI64 then
+      .error .overflow
+    else
+      match seqFromRec eqBase minI64 elem budget (n - 1) with
+      | .error e => .error e
+      | .ok xs =>
+        match elem n with
+        | .error msg => .error (.user msg)
+        | .ok v => .ok (xs ++ [v])
+
+/-- Ascending loop `1..=k` pushing `elem 1, ..., elem k`. -/
+def seqBuildAsc {α : Type} (elem : Int → Except String α) : Nat → Except RecErr (List α)
+  | 0 => .ok []
+  | k + 1 =>
+    match seqBuildAsc elem k with
+    | .error e => .error e
+    | .ok xs =>
+      match elem ((k + 1 : Nat) : Int) with
+      | .error msg => .error (.user msg)
+      | .ok v => .ok (xs ++ [v])
+
+/-- Guarded O(1)-check + ascending-loop lowering matching `compile.rs::try_seq_from_loop`. -/
+def seqFromLoop {α : Type} (eqBase : Bool) (minI64 : Int) (elem : Int → Except String α)
+    (limit : Nat) (n : Int) : Except RecErr (List α) :=
+  if eqBase && n < 0 then
+    if n < minI64 + (limit : Int) then .error .overflow else .error .maxDepth
+  else if n ≥ (limit : Int) then
+    .error .maxDepth
+  else if n ≤ 0 then
+    .ok []
+  else
+    seqBuildAsc elem n.toNat
+
+private theorem seqFromRec_neg_eqBase {α : Type} (minI64 : Int) (elem : Int → Except String α) :
+    ∀ (budget : Nat) (n : Int), minI64 ≤ n → n < 0 →
+      seqFromRec true minI64 elem budget n =
+        if n < minI64 + (budget : Int) then .error .overflow else .error .maxDepth
+  | 0, n, hmin, _ => by
+    simp [seqFromRec]; omega
+  | budget + 1, n, hmin, hneg => by
+    have hne : (n == 0) = false := beq_false_of_ne (by omega)
+    simp only [seqFromRec, Bool.true_and, Bool.not_true, Bool.false_and, Bool.or_false, hne,
+      Bool.false_eq_true, ↓reduceIte]
+    by_cases hle : n ≤ minI64
+    · simp [hle]; omega
+    · simp only [hle, ↓reduceIte]
+      have hih := seqFromRec_neg_eqBase minI64 elem budget (n - 1) (by omega) (by omega)
+      rw [hih]
+      by_cases hlt : n < minI64 + ((budget + 1 : Nat) : Int)
+      · have hlt' : n - 1 < minI64 + (budget : Int) := by omega
+        simp [hlt']; omega
+      · have hlt' : ¬ (n - 1 < minI64 + (budget : Int)) := by omega
+        simp [hlt']; omega
+
+private theorem seqFromRec_ge_budget {α : Type} (eqBase : Bool) (minI64 : Int)
+    (elem : Int → Except String α) (hmin : minI64 ≤ 0) :
+    ∀ (budget : Nat) (n : Int), (budget : Int) ≤ n →
+      seqFromRec eqBase minI64 elem budget n = .error .maxDepth
+  | 0, _, _ => rfl
+  | budget + 1, n, hge => by
+    have hcond : ((eqBase && n == 0) || (!eqBase && decide (n ≤ 0))) = false := by
+      cases eqBase <;> simp <;> omega
+    have hnotmin : ¬ (n ≤ minI64) := by omega
+    simp only [seqFromRec, hcond, Bool.false_eq_true, ↓reduceIte, hnotmin]
+    rw [seqFromRec_ge_budget eqBase minI64 elem hmin budget (n - 1) (by omega)]
+
+private theorem seqFromRec_nonneg_lt {α : Type} (eqBase : Bool) (minI64 : Int)
+    (elem : Int → Except String α) (hmin : minI64 ≤ 0) :
+    ∀ (k : Nat) (budget : Nat), k < budget →
+      seqFromRec eqBase minI64 elem budget (k : Int) = seqBuildAsc elem k
+  | 0, budget, hlt => by
+    cases budget with
+    | zero => omega
+    | succ b =>
+      cases eqBase <;> simp [seqFromRec, seqBuildAsc]
+  | k + 1, budget, hlt => by
+    cases budget with
+    | zero => omega
+    | succ b =>
+      have hcond : ((eqBase && (((k + 1 : Nat) : Int) == 0)) || (!eqBase && decide (((k + 1 : Nat) : Int) ≤ 0))) = false := by
+        cases eqBase <;> simp <;> omega
+      have hnotmin : ¬ (((k + 1 : Nat) : Int) ≤ minI64) := by omega
+      simp only [seqFromRec, hcond, Bool.false_eq_true, ↓reduceIte, hnotmin]
+      have hsub : ((k + 1 : Nat) : Int) - 1 = (k : Int) := by omega
+      rw [hsub, seqFromRec_nonneg_lt eqBase minI64 elem hmin k b (by omega)]
+      rfl
+
+/-- **Exact Equivalence of `try_seq_from_loop` (`seqFromLoop_eq_rec`, T77):**
+    For both `n == 0` (`eqBase = true`) and `n <= 0` (`eqBase = false`), any `minI64 ≤ 0`,
+    any `limit > 0`, and any `n ≥ minI64`, the guarded loop lowering `seqFromLoop` produces
+    the exact same `Except RecErr (List α)` result (value, overflow, depth, or element error)
+    as the un-lowered recursion `seqFromRec`. -/
+theorem seqFromLoop_eq_rec {α : Type} (eqBase : Bool) (minI64 : Int)
+    (elem : Int → Except String α) (limit : Nat) (n : Int)
+    (hmin : minI64 ≤ 0) (hlim : 0 < limit) (hn : minI64 ≤ n) :
+    seqFromLoop eqBase minI64 elem limit n = seqFromRec eqBase minI64 elem limit n := by
+  unfold seqFromLoop
+  by_cases hneg : n < 0
+  · cases eqBase with
+    | true =>
+      simp only [Bool.true_and, hneg, decide_true, ↓reduceIte]
+      exact (seqFromRec_neg_eqBase minI64 elem limit n hn hneg).symm
+    | false =>
+      have hnotge : ¬ (n ≥ (limit : Int)) := by omega
+      have hle0 : n ≤ 0 := by omega
+      cases limit with
+      | zero => omega
+      | succ b =>
+        simp only [Bool.false_and, Bool.false_eq_true, ↓reduceIte, hnotge, hle0]
+        simp [seqFromRec, hle0]
+  · have hnotneg : (eqBase && decide (n < 0)) = false := by simp [hneg]
+    simp only [hnotneg, Bool.false_eq_true, ↓reduceIte]
+    by_cases hge : n ≥ (limit : Int)
+    · simp only [hge, ↓reduceIte]
+      exact (seqFromRec_ge_budget eqBase minI64 elem hmin limit n (by omega)).symm
+    · simp only [hge, ↓reduceIte]
+      by_cases hle0 : n ≤ 0
+      · have hz : n = 0 := by omega
+        subst hz
+        cases limit with
+        | zero => omega
+        | succ b => cases eqBase <;> simp [seqFromRec]
+      · simp only [hle0, ↓reduceIte]
+        have hkn : (n.toNat : Int) = n := by omega
+        have hlt : n.toNat < limit := by omega
+        have hrec := seqFromRec_nonneg_lt eqBase minI64 elem hmin n.toNat limit hlt
+        rw [hkn] at hrec
+        exact hrec.symm
+
+/-- **Sharpness Witness for `try_seq_from_loop` (T77):**
+    Without the `eqBase` negative guard and `MAX_DEPTH` check, `IterRange(1..=n)` fabricates
+    `[]` for `n = -1` (where recursion hits `.maxDepth`) and succeeds for `n = 6` at `limit = 5`
+    (where recursion hits `.maxDepth`). -/
+theorem seqFrom_unguarded_eqBase_counterexample :
+    seqFromRec true (-100) (fun x => Except.ok x) 5 (-1) = .error .maxDepth ∧
+    seqFromRec true (-100) (fun x => Except.ok x) 5 (-96) = .error .overflow ∧
+    seqFromRec true (-100) (fun x => Except.ok x) 5 6 = .error .maxDepth := by
+  refine ⟨rfl, rfl, rfl⟩
+
+/-- Reference recursive set-max evaluator with `MAX_DEPTH` budget (`try_set_extremum_fold`). -/
+def setExtremumRec (base : Except String Int) : Nat → List Int → Except RecErr Int
+  | 0, _ => .error .maxDepth
+  | _ + 1, [] => base.mapError RecErr.user
+  | budget + 1, x :: xs =>
+    match setExtremumRec base budget xs with
+    | .error e => .error e
+    | .ok r => .ok (max x r)
+
+/-- Depth-guarded O(1) extremum lowering matching `compile.rs::try_set_extremum_fold`. -/
+def setExtremumOpt (base : Except String Int) (limit : Nat) (xs : List Int) : Except RecErr Int :=
+  if xs.length ≥ limit then
+    .error .maxDepth
+  else
+    match base with
+    | .error msg => .error (.user msg)
+    | .ok b => .ok (xs.foldr max b)
+
+/-- **Exact Equivalence of `try_set_extremum_fold` (`setExtremumOpt_eq_rec`):**
+    Checking `xs.length ≥ limit` BEFORE evaluating `base` matches `setExtremumRec` identically,
+    including when `base` fails and `xs.length ≥ limit`. -/
+theorem setExtremumOpt_eq_rec (base : Except String Int) :
+    ∀ (limit : Nat) (xs : List Int),
+      setExtremumOpt base limit xs = setExtremumRec base limit xs
+  | 0, xs => by simp [setExtremumOpt, setExtremumRec]
+  | limit + 1, [] => by
+    cases base <;> simp [setExtremumOpt, setExtremumRec, Except.mapError]
+  | limit + 1, x :: xs => by
+    have ih := setExtremumOpt_eq_rec base limit xs
+    simp only [setExtremumRec, ← ih, setExtremumOpt, List.length_cons]
+    by_cases h : xs.length ≥ limit
+    · have h' : xs.length + 1 ≥ limit + 1 := by omega
+      simp [h, h']
+    · have h' : ¬ (xs.length + 1 ≥ limit + 1) := by omega
+      cases base <;> simp [h, h']
+
 end TypedTLA
