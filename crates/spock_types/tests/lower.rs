@@ -1820,3 +1820,37 @@ fn relational_closure_rclosure_reachable_and_join_coerce_heterogeneous_nodes() {
         .contains("expected")
     );
 }
+
+#[test]
+fn non_exhaustive_match_on_recursive_variants_terminates_cleanly() {
+    // Regression for T27: Maranget's `uncovered` must short-circuit on empty pattern matrices
+    // instead of expanding recursive constructors infinitely into OOM.
+    let e1 = error(
+        "type List = Cons(Int, List) | Nil
+         impl State { fn f(self, xs: List) -> Int { match xs { Nil => 0 } } }",
+        "",
+    );
+    assert!(e1.contains("`Cons(_, _)`"), "expected Cons(_, _), got: {e1}");
+
+    let e2 = error(
+        "type Even = ESucc(Odd) | EZero
+         type Odd = OSucc(Even)
+         impl State { fn f(self, e: Even) -> Int { match e { EZero => 0 } } }",
+        "",
+    );
+    assert!(e2.contains("`ESucc(_)`"), "expected ESucc(_), got: {e2}");
+
+    let e3 = error(
+        "type List = Cons(Int, List) | Nil
+         impl State { fn f(self, xs: List) -> Int { match xs { Nil if true => 0 } } }",
+        "",
+    );
+    assert!(e3.contains("every value"), "expected every value, got: {e3}");
+
+    let e4 = error(
+        "type List = Cons(Int, List) | Nil
+         impl State { fn f(self, xs: List) -> Int { match xs { Cons(_, Cons(_, Nil)) => 0, Nil => 1 } } }",
+        "",
+    );
+    assert!(e4.contains("`Cons(_, Cons(_, Cons(_, _)))`"), "unexpected witness: {e4}");
+}

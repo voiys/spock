@@ -6106,8 +6106,11 @@ impl<'a> Lowerer<'a> {
     /// patterns, if there are such values. This is Maranget's check that a row of wildcards is
     /// useful ("Warnings for pattern matching", 2007), keeping the constructors that make it so.
     fn uncovered(&self, tys: &[Ty], rows: Vec<Vec<&ir::Pattern>>) -> Option<Vec<String>> {
+        if rows.is_empty() {
+            return Some(vec!["_".into(); tys.len()]);
+        }
         let Some((&ty, tys)) = tys.split_first() else {
-            return rows.is_empty().then(Vec::new);
+            return None;
         };
         let mut split = Vec::new();
         for row in rows {
@@ -6120,7 +6123,7 @@ impl<'a> Lowerer<'a> {
             }
         }
         let wild = |p: &ir::Pattern| matches!(p, ir::Pattern::Wild | ir::Pattern::Bind(_));
-        if !split.is_empty() && split.iter().all(|row| wild(row[0])) {
+        if split.iter().all(|row| wild(row[0])) {
             let rows = split.iter().map(|row| row[1..].to_vec()).collect();
             let mut witness = crate::grow_stack(|| self.uncovered(tys, rows))?;
             witness.insert(0, "_".into());

@@ -529,8 +529,11 @@ impl<'p> Validator<'p> {
     /// Whether some value of `tys` is matched by no row. Maranget's usefulness check,
     /// mirroring `spock_types` lowering's exhaustiveness checker.
     fn uncovered(&self, tys: &[Ty], rows: Vec<Vec<&Pattern>>) -> bool {
+        if rows.is_empty() {
+            return true;
+        }
         let Some((&ty, rest)) = tys.split_first() else {
-            return rows.is_empty();
+            return false;
         };
         let mut split = Vec::new();
         for row in rows {
@@ -543,7 +546,7 @@ impl<'p> Validator<'p> {
             }
         }
         let wild = |p: &Pattern| matches!(p, Pattern::Wild | Pattern::Bind(_));
-        if !split.is_empty() && split.iter().all(|row| wild(row[0])) {
+        if split.iter().all(|row| wild(row[0])) {
             let rows = split.iter().map(|row| row[1..].to_vec()).collect();
             return self.uncovered(rest, rows);
         }

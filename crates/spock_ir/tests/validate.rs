@@ -920,4 +920,47 @@ fn match_arms_must_be_non_empty_and_exhaustive() {
         p.validate().unwrap_err().message.contains("doesn't cover every value"),
         "non-exhaustive step match must be rejected"
     );
+
+    // Regression for T27: non-exhaustive match on a recursive variant must terminate and fail.
+    let mut rec = lost_update();
+    let int_ty = rec.intern(Type::Int);
+    let list_id = TypeId(rec.types.len() as u32);
+    let list_ty = rec.intern(Type::Def(list_id));
+    rec.types.push(TypeDef {
+        name: "List".into(),
+        kind: TypeDefKind::Variant(vec![
+            Ctor {
+                name: "Cons".into(),
+                fields: vec![
+                    Field { name: "0".into(), ty: int_ty, span },
+                    Field { name: "1".into(), ty: list_ty, span },
+                ],
+                span,
+            },
+            Ctor { name: "Nil".into(), fields: vec![], span },
+        ]),
+        span,
+    });
+    let nil_expr = Expr { kind: ExprKind::Ctor(list_id, 1, vec![]), ty: list_ty, span };
+    rec.fns[0].body = Expr {
+        kind: ExprKind::Match {
+            scrutinee: Box::new(nil_expr.clone()),
+            arms: vec![(Pattern::Ctor(list_id, 1, vec![]), b(true))],
+        },
+        ty: bool_ty,
+        span,
+    };
+    assert!(
+        rec.validate().unwrap_err().message.contains("doesn't cover every value"),
+        "recursive variant non-exhaustive expression match must terminate and reject"
+    );
+    rec.fns[0].body = b(true);
+    rec.actions[0].body = Step::Match {
+        scrutinee: nil_expr,
+        arms: vec![(Pattern::Ctor(list_id, 1, vec![]), Step::Stop)],
+    };
+    assert!(
+        rec.validate().unwrap_err().message.contains("doesn't cover every value"),
+        "recursive variant non-exhaustive step match must terminate and reject"
+    );
 }
