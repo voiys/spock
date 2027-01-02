@@ -273,3 +273,115 @@ fn seq_from_loop_preserves_negative_base_and_max_depth() {
     "#;
     check_case(extremum, "a recursion deeper than 100000 calls");
 }
+
+#[test]
+fn tail_rec_loop_enforces_max_depth_and_argument_error_order() {
+    // Regression for T78: `try_tail_rec_loop` must match un-lowered `CallFn` recursion on
+    // `MAX_DEPTH` (99,999 nested calls succeed, 100,000th fails), terminate non-terminating
+    // tail loops promptly with the depth error, evaluate call arguments before failing on
+    // depth, and preserve ambient caller frame depth when invoked inside another recursion.
+    let check_case = |src: &str, expect: &str| {
+        for backend in [Backend::MachineCode, Backend::Vm] {
+            let options = Options { workers: 1, progress: false, ..Options::default() };
+            let r = check_on(&load(src, "m"), &options, backend);
+            if expect == "ok" {
+                assert_eq!(r.outcome, Outcome::Ok, "{backend:?}: {:?}", r.outcome);
+            } else {
+                match &r.outcome {
+                    Outcome::Error { message, .. } => assert!(
+                        message.contains(expect),
+                        "{backend:?}: expected `{expect}`, got `{message}`"
+                    ),
+                    other => panic!("{backend:?}: expected error `{expect}`, got {other:?}"),
+                }
+            }
+        }
+    };
+
+    let count_spec = |limit: i64| {
+        format!(
+            "struct State {{ x: Int }}
+            fn count(i: Int, acc: Int) -> Int {{ if i >= {limit} {{ acc }} else {{ count(i + 1, acc + 2) }} }}
+            impl State {{
+                action init() -> State {{ State {{ x: 0 }} }}
+                action next(self) -> State {{ require self.x < 1; Self {{ x: count(self.x, 0) }} }}
+            }}
+            model m {{ init = State::init; next = State::next; deadlock = false; }}"
+        )
+    };
+    // Exact boundary: 99,999 nested tail calls succeed; 100,000 and 150,000 fail with MAX_DEPTH.
+    check_case(&count_spec(99_999), "ok");
+    check_case(&count_spec(100_000), "a recursion deeper than 100000 calls");
+    check_case(&count_spec(150_000), "a recursion deeper than 100000 calls");
+
+    // Non-terminating tail recursion must hit MAX_DEPTH immediately instead of spinning forever.
+    let spin_spec = r#"
+        struct State { x: Int }
+        fn spin(i: Int) -> Int { if i < 0 { 0 } else { spin(i + 1) } }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action next(self) -> State { require self.x < 1; Self { x: self.x + 1 + spin(self.x) } }
+        }
+        model m { init = State::init; next = State::next; deadlock = false; }
+    "#;
+    check_case(spin_spec, "a recursion deeper than 100000 calls");
+
+    // Argument error on the 100,000th nested tail call fires BEFORE the depth check (CallFn parity).
+    let arg_err_spec = r#"
+        struct State { x: Int }
+        fn count(i: Int, acc: Int) -> Int {
+            if i >= 100001 { acc }
+            else if i == 99999 { count(i + 1, 1 / 0) }
+            else { count(i + 1, acc + 1) }
+        }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action next(self) -> State { require self.x < 1; Self { x: count(self.x, 0) } }
+        }
+        model m { init = State::init; next = State::next; deadlock = false; }
+    "#;
+    check_case(arg_err_spec, "division by zero");
+
+    // Seq-accumulator tail recursion (`Build::Seq` promotion) also enforces MAX_DEPTH.
+    let seq_acc_spec = r#"
+        struct State { n: Int }
+        fn build(i: Int, acc: Seq<Int>) -> Seq<Int> {
+            if i >= 100000 { acc } else { build(i + 1, acc.push(i)) }
+        }
+        impl State {
+            action init() -> State { State { n: 0 } }
+            action next(self) -> State { self }
+            fn ok(self) -> Bool { build(self.n, []).len() == 100000 }
+        }
+        model m { init = State::init; next = State::next; invariants = [State::ok]; deadlock = false; }
+    "#;
+    check_case(seq_acc_spec, "a recursion deeper than 100000 calls");
+
+    // Ambient depth guard: outer recursion at depth 60,000 calling a 50,000-step tail recursion.
+    let ambient_spec = r#"
+        struct State { n: Int }
+        fn count(i: Int, acc: Int) -> Int { if i >= 50000 { acc } else { count(i + 1, acc + 1) } }
+        fn wrap(d: Int) -> Int { if d == 0 { count(0, 0) } else { 0 + wrap(d - 1) } }
+        impl State {
+            action init() -> State { State { n: 60000 } }
+            action next(self) -> State { self }
+            fn ok(self) -> Bool { wrap(self.n) == 50000 }
+        }
+        model m { init = State::init; next = State::next; invariants = [State::ok]; deadlock = false; }
+    "#;
+    check_case(ambient_spec, "a recursion deeper than 100000 calls");
+
+    // Tail recursion calling a nested recursive helper after 60,000 tail steps must preserve total depth.
+    let nested_callee_spec = r#"
+        struct State { n: Int }
+        fn inner(d: Int) -> Int { if d == 0 { 0 } else { 0 + inner(d - 1) } }
+        fn outer(i: Int) -> Int { if i >= 60000 { inner(50000) } else { outer(i + 1) } }
+        impl State {
+            action init() -> State { State { n: 0 } }
+            action next(self) -> State { self }
+            fn ok(self) -> Bool { outer(self.n) == 0 }
+        }
+        model m { init = State::init; next = State::next; invariants = [State::ok]; deadlock = false; }
+    "#;
+    check_case(nested_callee_spec, "a recursion deeper than 100000 calls");
+}

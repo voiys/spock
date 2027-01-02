@@ -788,4 +788,104 @@ theorem setExtremumOpt_eq_rec (base : Except String Int) :
     · have h' : ¬ (xs.length + 1 ≥ limit + 1) := by omega
       cases base <;> simp [h, h']
 
+/-! ### Part 7: Exact Equivalence & Termination of `try_tail_rec_loop` (T78) -/
+
+/-- Reference `CallFn` tail-recursion semantics with `rem` nested calls remaining before
+    `frames.len() >= MAX_DEPTH` (`vm.rs::call_fn`). Arguments are evaluated before checking
+    the depth limit on the recursive call. -/
+def tailCallFnEval {α β : Type} (step : α → Sum (Except String β) (Except String α)) :
+    Nat → α → Except RecErr β
+  | rem, x =>
+    match step x with
+    | .inl (.ok v) => .ok v
+    | .inl (.error msg) => .error (.user msg)
+    | .inr (.error msg) => .error (.user msg)
+    | .inr (.ok x') =>
+      match rem with
+      | 0 => .error .maxDepth
+      | rem' + 1 => tailCallFnEval step rem' x'
+
+/-- Entry into `CallFn` from ambient call depth `ambient` with stack limit `limit`. -/
+def tailRecAt {α β : Type} (step : α → Sum (Except String β) (Except String α))
+    (limit ambient : Nat) (x : α) : Except RecErr β :=
+  if ambient ≥ limit then .error .maxDepth
+  else tailCallFnEval step (limit - 1 - ambient) x
+
+/-- Inline countdown loop emitted by `compile.rs::try_tail_rec_loop` (gated on `!self.in_fn`,
+    so `ambient = 0`), checking `rem = 0` after evaluating tail-call arguments. -/
+def tailLoopEval {α β : Type} (step : α → Sum (Except String β) (Except String α))
+    (rem : Nat) (x : α) : Except RecErr β :=
+  match step x with
+  | .inl (.ok v) => .ok v
+  | .inl (.error msg) => .error (.user msg)
+  | .inr (.error msg) => .error (.user msg)
+  | .inr (.ok x') =>
+    if rem = 0 then .error .maxDepth
+    else tailLoopEval step (rem - 1) x'
+
+private theorem tailLoopEval_eq_callFn {α β : Type}
+    (step : α → Sum (Except String β) (Except String α)) :
+    ∀ (rem : Nat) (x : α), tailLoopEval step rem x = tailCallFnEval step rem x
+  | 0, x => by
+    unfold tailLoopEval tailCallFnEval
+    cases step x with
+    | inl r => cases r <;> rfl
+    | inr r => cases r <;> rfl
+  | rem + 1, x => by
+    unfold tailLoopEval tailCallFnEval
+    cases step x with
+    | inl r => cases r <;> rfl
+    | inr r =>
+      cases r with
+      | error msg => rfl
+      | ok x' =>
+        simp only [Nat.add_one_ne_zero, ↓reduceIte, Nat.add_sub_cancel]
+        exact tailLoopEval_eq_callFn step rem x'
+
+/-- **Exact Equivalence of `try_tail_rec_loop` (`tailLoopEval_eq_rec`, T78):**
+    For any `limit > 0`, running the countdown loop from `rem = limit - 1` at top level
+    (`ambient = 0`) produces the exact same value, argument error, base error, or `maxDepth`
+    error as un-lowered `CallFn` recursion. -/
+theorem tailLoopEval_eq_rec {α β : Type}
+    (step : α → Sum (Except String β) (Except String α))
+    (limit : Nat) (hlim : 0 < limit) (x : α) :
+    tailLoopEval step (limit - 1) x = tailRecAt step limit 0 x := by
+  unfold tailRecAt
+  have hnotge : ¬ (0 ≥ limit) := by omega
+  simp only [hnotge, ↓reduceIte, Nat.sub_zero]
+  exact tailLoopEval_eq_callFn step (limit - 1) x
+
+/-- **Guaranteed Termination on Non-Terminating Tail Recursion (`tailLoopEval_nonterm_terminates`, T78):**
+    Any tail recursion that never reaches a base case (such as `spin(i) = spin(i + 1)`)
+    terminates in at most `rem + 1` steps with `.error .maxDepth`. -/
+theorem tailLoopEval_nonterm_terminates {α β : Type}
+    (step : α → Sum (Except String β) (Except String α))
+    (hstep : ∀ x, ∃ x', step x = .inr (.ok x')) :
+    ∀ (rem : Nat) (x : α), tailLoopEval step rem x = .error .maxDepth
+  | 0, x => by
+    rcases hstep x with ⟨x', hx'⟩
+    unfold tailLoopEval
+    simp [hx']
+  | rem + 1, x => by
+    rcases hstep x with ⟨x', hx'⟩
+    unfold tailLoopEval
+    simp only [hx', Nat.add_one_ne_zero, ↓reduceIte, Nat.add_sub_cancel]
+    exact tailLoopEval_nonterm_terminates step hstep rem x'
+
+/-- **Argument-Error Precedence & Ambient-Depth Fence (`tailLoopEval_ambient_depth_counterexample`, T78):**
+    1. Evaluating tail-call arguments before checking `rem = 0` preserves argument errors on
+       the `MAX_DEPTH`-th call (matching `CallFn`).
+    2. Without the `!self.in_fn` gate, calling a 2-step tail recursion from ambient depth `3`
+       with `limit = 5` would succeed (`tailLoopEval step 4 2 = .ok 0`) even though `CallFn`
+       exceeds `limit` (`tailRecAt step 5 3 2 = .error .maxDepth`). -/
+theorem tailLoopEval_ambient_depth_counterexample :
+    let countdown : Nat → Sum (Except String Nat) (Except String Nat) :=
+      fun n => if n == 0 then .inl (.ok 0) else .inr (.ok (n - 1))
+    let errOnLast : Nat → Sum (Except String Nat) (Except String Nat) :=
+      fun _ => .inr (.error "div0")
+    tailLoopEval errOnLast 0 0 = .error (.user "div0") ∧
+    tailRecAt countdown 5 3 2 = .error .maxDepth ∧
+    tailLoopEval countdown 4 2 = .ok 0 := by
+  refine ⟨by unfold tailLoopEval; rfl, by rfl, by simp [tailLoopEval]⟩
+
 end TypedTLA

@@ -82,6 +82,15 @@ enum MapProbe {
     Register(Reg),
 }
 
+/// Countdown state enforcing `MAX_DEPTH` across inline `try_tail_rec_loop` back-edges.
+#[derive(Clone, Copy)]
+struct TailDepth {
+    rem: Reg,
+    zero: Reg,
+    one: Reg,
+    fail: Label,
+}
+
 /// A projection whose inputs are already in registers. Only reads of immutable
 /// values qualify, never the slots of a successor under construction.
 #[derive(Clone, Copy, PartialEq)]
@@ -6921,6 +6930,12 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 _ => !has_call(e, f),
             }
         }
+        // Inside a compiled function body, ambient call depth can already be nonzero:
+        // lowering tail recursion into a loop here would mask the caller's frames
+        // from the runtime `MAX_DEPTH` check.
+        if self.in_fn {
+            return Ok(None);
+        }
         // A tail loop may read the current state directly, including on its
         // first invocation from an entry. Avoid a frame just to reach the loop.
         let current = args.first().and_then(|a| self.state_of(a, scope)) == Some(Src::Cur);
@@ -6931,22 +6946,24 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         if !has_call(&func.body, f) || !only_tail_calls(&func.body, f, args.len()) {
             return Ok(None);
         }
-        if current {
-            let mut forwarded = true;
-            func.body.visit(&mut |e| {
-                if let ExprKind::Call(callee, actual) = &e.kind {
-                    if *callee == f {
-                        forwarded &= matches!(actual[0].kind, ExprKind::Local(LocalId(0)));
-                    } else if !self.in_fn && self.reaches_recursive(*callee) {
-                        // Keep the original frame around nested recursion so
-                        // its call-depth limit and demanded errors are unchanged.
-                        forwarded = false;
+        let mut body_ok = true;
+        func.body.visit(&mut |e| match &e.kind {
+            ExprKind::Call(callee, actual) => {
+                if *callee == f {
+                    if current {
+                        body_ok &= matches!(actual[0].kind, ExprKind::Local(LocalId(0)));
                     }
+                } else if self.reaches_recursive(*callee) {
+                    // Keep the original frames around nested recursion so its
+                    // call-depth limit and demanded errors are unchanged.
+                    body_ok = false;
                 }
-            });
-            if !forwarded {
-                return Ok(None);
             }
+            ExprKind::Enabled(..) => body_ok = false,
+            _ => {}
+        });
+        if !body_ok {
+            return Ok(None);
         }
         let seq_acc_idx = args.iter().enumerate().find_map(|(i, a)| {
             if matches!(&a.kind, ExprKind::Seq(xs) if xs.is_empty())
@@ -6982,12 +6999,34 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         let dst = self.reg();
         let top = self.label();
         let done = self.label();
+        // Enforce `MAX_DEPTH` on every tail back-edge: entering `f` at depth 0 consumes
+        // frame 1, so `MAX_DEPTH - 1` nested tail calls succeed and call `MAX_DEPTH` fails.
+        let init_rem = self.konst(Word::int((crate::vm::MAX_DEPTH - 1) as i32));
+        let rem = self.reg();
+        self.emit(Inst::Move { dst: rem, src: init_rem });
+        let depth = TailDepth {
+            rem,
+            zero: self.konst(Word::int(0)),
+            one: self.konst(Word::int(1)),
+            fail: self.label(),
+        };
         self.place(top);
         self.inlined += 1;
-        let res =
-            self.emit_tail_body(&func.body, f, &param_regs, seq_acc, top, done, dst, &mut sub);
+        let res = self.emit_tail_body(
+            &func.body,
+            f,
+            &param_regs,
+            seq_acc,
+            depth,
+            top,
+            done,
+            dst,
+            &mut sub,
+        );
         self.inlined -= 1;
         res?;
+        self.place(depth.fail);
+        self.fail(&format!("a recursion deeper than {} calls", crate::vm::MAX_DEPTH));
         self.place(done);
         Ok(Some(dst))
     }
@@ -7038,6 +7077,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         f: FnId,
         param_regs: &[Option<Reg>],
         seq_acc: Option<(usize, u32)>,
+        depth: TailDepth,
         top: Label,
         done: Label,
         dst: Reg,
@@ -7070,6 +7110,15 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     moves.push((dst, src));
                     overwritten.insert(dst);
                 }
+                // Check `MAX_DEPTH` after evaluating all call arguments, matching `CallFn`.
+                let at_limit = self.op2(Op2::Eq, depth.rem, depth.zero);
+                self.emit(Inst::Test { cond: at_limit, when: true, to: depth.fail });
+                self.emit(Inst::Op2 {
+                    op: Op2::Sub,
+                    dst: depth.rem,
+                    a: depth.rem,
+                    b: depth.one,
+                });
                 for (dst, src) in moves {
                     self.emit(Inst::Move { dst, src });
                 }
@@ -7085,6 +7134,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     f,
                     param_regs,
                     seq_acc,
+                    depth,
                     top,
                     done,
                     dst,
@@ -7096,6 +7146,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     f,
                     param_regs,
                     seq_acc,
+                    depth,
                     top,
                     done,
                     dst,
@@ -7106,7 +7157,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 let mut inner = scope.clone();
                 let bind = self.bind_value(value, &mut inner)?;
                 inner.set(*local, bind);
-                self.emit_tail_body(body, f, param_regs, seq_acc, top, done, dst, &mut inner)
+                self.emit_tail_body(body, f, param_regs, seq_acc, depth, top, done, dst, &mut inner)
             }
             ExprKind::Match { scrutinee, arms } => {
                 let v = self.expr(scrutinee, scope)?;
@@ -7119,6 +7170,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                         f,
                         param_regs,
                         seq_acc,
+                        depth,
                         top,
                         done,
                         dst,
