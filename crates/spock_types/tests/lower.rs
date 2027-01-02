@@ -1883,3 +1883,57 @@ fn non_exhaustive_match_on_recursive_variants_terminates_cleanly() {
     );
     assert!(e4.contains("`Cons(_, Cons(_, Cons(_, _)))`"), "unexpected witness: {e4}");
 }
+
+#[test]
+fn ghost_taint_propagates_through_constants_holding_closures_and_fn_refs() {
+    // Regression for T28: constants holding ghost-reading fn-refs, closures, chained constants,
+    // or container constants must propagate ghost taint into actions (both directly and through
+    // helper functions), while clean constants and struct-literal state constants stay allowed.
+    let base = r#"
+        struct State { x: 0..=1, #g: 0..=1 }
+        fn read_g(s: State) -> 0..=1 { s.#g }
+        fn read_x(s: State) -> 0..=1 { s.x }
+        const INIT: State = State { x: 0, #g: 1 };
+        const F: fn(State) -> 0..=1 = read_g;
+        const F_CL: fn(State) -> 0..=1 = fn(s: State) { s.#g };
+        const F2: fn(State) -> 0..=1 = F;
+        const FS: Seq<fn(State) -> 0..=1> = [read_g];
+        const CLEAN: fn(State) -> 0..=1 = read_x;
+        fn call_f(s: State) -> 0..=1 { F(s) }
+    "#;
+
+    for (label, body) in [
+        ("direct fn-ref const", "Self { x: F(self), #g: self.#g }"),
+        ("closure const", "Self { x: F_CL(self), #g: self.#g }"),
+        ("chained const", "Self { x: F2(self), #g: self.#g }"),
+        ("seq const", "Self { x: FS[0](self), #g: self.#g }"),
+        ("helper calling const", "Self { x: call_f(self), #g: self.#g }"),
+        ("guard reading const", "require F(self) == 1; Self { x: 1, #g: self.#g }"),
+    ] {
+        let src = format!(
+            "{base}
+             impl State {{
+                 action init() -> State {{ INIT }}
+                 action next(self) -> State {{ {body} }}
+             }}
+             model m {{ init = State::init; next = State::next; }}"
+        );
+        let err = load("ghost_const.spock", &src, Some("m"))
+            .expect_err(&format!("{label} must be rejected by ghost non-interference"));
+        assert!(err.to_string().contains("ghost"), "{label}: {err}");
+    }
+
+    // Positive controls: `INIT` state literal, `CLEAN` fn-ref const alongside `F`, and `F`
+    // inside invariants and `#g` ghost updates must all lower cleanly!
+    let ok_src = format!(
+        "{base}
+         impl State {{
+             action init() -> State {{ INIT }}
+             action next(self) -> State {{ Self {{ x: CLEAN(self), #g: F(self) }} }}
+             fn inv(self) -> Bool {{ F(self) == self.#g }}
+         }}
+         model m {{ init = State::init; next = State::next; invariants = [State::inv]; }}"
+    );
+    let prog = load("ghost_const_ok.spock", &ok_src, Some("m")).expect("clean consts allowed");
+    assert_eq!(prog.validate(), Ok(()));
+}

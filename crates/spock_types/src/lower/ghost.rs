@@ -10,8 +10,8 @@
 use std::collections::{HashMap, HashSet};
 
 use spock_ir::{
-    self as ir, ActionId, BinOp, Expr, ExprKind as K, FnId, LocalId, PathStep, Pattern, Program,
-    Step, Ty, Type, TypeDefKind, TypeId,
+    self as ir, ActionId, BinOp, ConstId, Expr, ExprKind as K, FnId, LocalId, PathStep, Pattern,
+    Program, Step, Ty, Type, TypeDefKind, TypeId,
 };
 use spock_syntax::{Diagnostic, Span};
 
@@ -97,16 +97,53 @@ struct GhostInfo {
     /// `__apply_*` reads a ghost field (transitively). Tracked per arm so a clean closure of
     /// the same `fn(...)` signature is never tainted by an invariant's ghost-reading closure.
     ghost_ctors: HashSet<(TypeId, u32)>,
+    /// Constants whose initializers read a ghost field or hold a ghost-reading closure/fn-ref
+    /// (transitively), or unbound constants whose type carries a ghost-reading closure enum.
+    const_reads_ghost: HashSet<ConstId>,
     /// Synthetic `steps_to` actions whose target comparison implicitly inspects `#ghost` fields.
     steps_to_ghost: HashSet<ActionId>,
 }
 
 type CtorKey = (TypeId, u32);
-type GhostEdges = (Vec<FnId>, Vec<CtorKey>);
+type GhostEdges = (Vec<FnId>, Vec<CtorKey>, Vec<ConstId>);
+
+fn ty_contains_def_in(
+    p: &Program,
+    ty: Ty,
+    defs: &HashSet<TypeId>,
+    seen: &mut HashSet<Ty>,
+) -> bool {
+    if !seen.insert(ty) {
+        return false;
+    }
+    match p.ty(ty) {
+        Type::Set(e) | Type::Seq(e) => ty_contains_def_in(p, *e, defs, seen),
+        Type::Map(k, v) => {
+            ty_contains_def_in(p, *k, defs, seen) || ty_contains_def_in(p, *v, defs, seen)
+        }
+        Type::Tuple(es) => es.iter().any(|&e| ty_contains_def_in(p, e, defs, seen)),
+        Type::Def(id) => {
+            if defs.contains(id) {
+                return true;
+            }
+            match &p.def(*id).kind {
+                TypeDefKind::Struct(fields) => {
+                    fields.iter().any(|f| ty_contains_def_in(p, f.ty, defs, seen))
+                }
+                TypeDefKind::Variant(ctors) => ctors
+                    .iter()
+                    .any(|c| c.fields.iter().any(|f| ty_contains_def_in(p, f.ty, defs, seen))),
+                TypeDefKind::Atoms(_) | TypeDefKind::Abstract => false,
+            }
+        }
+        _ => false,
+    }
+}
 
 fn compute_ghost_info(p: &Program, steps_to_ids: &HashSet<ActionId>) -> GhostInfo {
     let mut fn_reads_ghost: HashSet<FnId> = HashSet::new();
     let mut ghost_ctors: HashSet<CtorKey> = HashSet::new();
+    let mut const_reads_ghost: HashSet<ConstId> = HashSet::new();
     let mut steps_to_ghost: HashSet<ActionId> = HashSet::new();
     for &aid in steps_to_ids {
         if p.actions
@@ -119,6 +156,7 @@ fn compute_ghost_info(p: &Program, steps_to_ids: &HashSet<ActionId>) -> GhostInf
     }
     let mut fn_edges: HashMap<FnId, GhostEdges> = HashMap::new();
     let mut ctor_edges: HashMap<CtorKey, GhostEdges> = HashMap::new();
+    let mut const_edges: HashMap<ConstId, GhostEdges> = HashMap::new();
 
     for (i, f) in p.fns.iter().enumerate() {
         let fid = FnId(i as u32);
@@ -129,6 +167,7 @@ fn compute_ghost_info(p: &Program, steps_to_ids: &HashSet<ActionId>) -> GhostInf
                         let mut reads = false;
                         let mut calls = Vec::new();
                         let mut ctors = Vec::new();
+                        let mut consts = Vec::new();
                         scan_fn_expr(
                             p,
                             &steps_to_ghost,
@@ -136,11 +175,12 @@ fn compute_ghost_info(p: &Program, steps_to_ids: &HashSet<ActionId>) -> GhostInf
                             &mut reads,
                             &mut calls,
                             &mut ctors,
+                            &mut consts,
                         );
                         if reads {
                             ghost_ctors.insert((*tid, *ci));
                         }
-                        ctor_edges.insert((*tid, *ci), (calls, ctors));
+                        ctor_edges.insert((*tid, *ci), (calls, ctors, consts));
                     }
                 }
             } else if let Some(fn_param) = f.locals.first()
@@ -150,47 +190,114 @@ fn compute_ghost_info(p: &Program, steps_to_ids: &HashSet<ActionId>) -> GhostInf
                 let mut reads = false;
                 let mut calls = Vec::new();
                 let mut ctors = Vec::new();
-                scan_fn_expr(p, &steps_to_ghost, &f.body, &mut reads, &mut calls, &mut ctors);
+                let mut consts = Vec::new();
+                scan_fn_expr(
+                    p,
+                    &steps_to_ghost,
+                    &f.body,
+                    &mut reads,
+                    &mut calls,
+                    &mut ctors,
+                    &mut consts,
+                );
                 if reads {
                     ghost_ctors.insert((tid, 0));
                 }
-                ctor_edges.insert((tid, 0), (calls, ctors));
+                ctor_edges.insert((tid, 0), (calls, ctors, consts));
             }
             continue;
         }
         let mut reads = false;
         let mut calls = Vec::new();
         let mut ctors = Vec::new();
-        scan_fn_expr(p, &steps_to_ghost, &f.body, &mut reads, &mut calls, &mut ctors);
+        let mut consts = Vec::new();
+        scan_fn_expr(
+            p,
+            &steps_to_ghost,
+            &f.body,
+            &mut reads,
+            &mut calls,
+            &mut ctors,
+            &mut consts,
+        );
         if reads {
             fn_reads_ghost.insert(fid);
         }
-        fn_edges.insert(fid, (calls, ctors));
+        fn_edges.insert(fid, (calls, ctors, consts));
+    }
+
+    for (i, c) in p.consts.iter().enumerate() {
+        let cid = ConstId(i as u32);
+        if let Some(val) = &c.value {
+            let mut reads = false;
+            let mut calls = Vec::new();
+            let mut ctors = Vec::new();
+            let mut consts = Vec::new();
+            scan_fn_expr(
+                p,
+                &steps_to_ghost,
+                val,
+                &mut reads,
+                &mut calls,
+                &mut ctors,
+                &mut consts,
+            );
+            if reads {
+                const_reads_ghost.insert(cid);
+            }
+            const_edges.insert(cid, (calls, ctors, consts));
+        }
     }
 
     let mut changed = true;
     while changed {
         changed = false;
-        for (&fid, (cs, cts)) in &fn_edges {
+        for (&fid, (cs, cts, kts)) in &fn_edges {
             if !fn_reads_ghost.contains(&fid)
                 && (cs.iter().any(|c| fn_reads_ghost.contains(c))
-                    || cts.iter().any(|ct| ghost_ctors.contains(ct)))
+                    || cts.iter().any(|ct| ghost_ctors.contains(ct))
+                    || kts.iter().any(|k| const_reads_ghost.contains(k)))
             {
                 fn_reads_ghost.insert(fid);
                 changed = true;
             }
         }
-        for (&ct_key, (cs, cts)) in &ctor_edges {
+        for (&ct_key, (cs, cts, kts)) in &ctor_edges {
             if !ghost_ctors.contains(&ct_key)
                 && (cs.iter().any(|c| fn_reads_ghost.contains(c))
-                    || cts.iter().any(|ct| ghost_ctors.contains(ct)))
+                    || cts.iter().any(|ct| ghost_ctors.contains(ct))
+                    || kts.iter().any(|k| const_reads_ghost.contains(k)))
             {
                 ghost_ctors.insert(ct_key);
                 changed = true;
             }
         }
+        for (&cid, (cs, cts, kts)) in &const_edges {
+            if !const_reads_ghost.contains(&cid)
+                && (cs.iter().any(|c| fn_reads_ghost.contains(c))
+                    || cts.iter().any(|ct| ghost_ctors.contains(ct))
+                    || kts.iter().any(|k| const_reads_ghost.contains(k)))
+            {
+                const_reads_ghost.insert(cid);
+                changed = true;
+            }
+        }
+        if !ghost_ctors.is_empty() {
+            let ghost_ctor_defs: HashSet<TypeId> =
+                ghost_ctors.iter().map(|&(tid, _)| tid).collect();
+            for (i, c) in p.consts.iter().enumerate() {
+                let cid = ConstId(i as u32);
+                if c.value.is_none()
+                    && !const_reads_ghost.contains(&cid)
+                    && ty_contains_def_in(p, c.ty, &ghost_ctor_defs, &mut HashSet::new())
+                {
+                    const_reads_ghost.insert(cid);
+                    changed = true;
+                }
+            }
+        }
     }
-    GhostInfo { fn_reads_ghost, ghost_ctors, steps_to_ghost }
+    GhostInfo { fn_reads_ghost, ghost_ctors, const_reads_ghost, steps_to_ghost }
 }
 
 fn scan_fn_expr(
@@ -200,6 +307,7 @@ fn scan_fn_expr(
     reads: &mut bool,
     calls: &mut Vec<FnId>,
     ctors: &mut Vec<(TypeId, u32)>,
+    consts: &mut Vec<ConstId>,
 ) {
     e.visit(&mut |sub| match &sub.kind {
         K::Field(base, idx) => {
@@ -214,6 +322,7 @@ fn scan_fn_expr(
         }
         K::Call(fid, _) => calls.push(*fid),
         K::Ctor(tid, ci, _) => ctors.push((*tid, *ci)),
+        K::Const(cid) => consts.push(*cid),
         K::Binary(
             BinOp::Eq | BinOp::Ne | BinOp::In | BinOp::Subset | BinOp::Union | BinOp::Intersect
             | BinOp::Diff,
@@ -410,8 +519,8 @@ fn expr_is_tainted(p: &Program, info: &GhostInfo, e: &Expr, tainted: &HashSet<Lo
         | K::Rational(_)
         | K::Char(_)
         | K::Str(_)
-        | K::Atom(_, _)
-        | K::Const(_) => false,
+        | K::Atom(_, _) => false,
+        K::Const(cid) => info.const_reads_ghost.contains(cid),
         K::Local(lid) => tainted.contains(lid),
         K::Field(base, idx) => {
             field_is_ghost(p, base.ty, *idx) || expr_is_tainted(p, info, base, tainted)
