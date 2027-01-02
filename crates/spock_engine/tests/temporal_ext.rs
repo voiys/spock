@@ -3286,3 +3286,37 @@ fn guarantees_changes_within_a_row_share_one_witness() {
         );
     }
 }
+
+#[test]
+fn extended_temporal_rejects_state_and_step_constraints() {
+    // Regression for T68: `guarantees`, `exists_var`, and `forall_var` must reject models with
+    // `constraints` or `step_constraints` instead of silently passing on the truncated graph.
+    let src = r#"
+        struct State { x: Int }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action next(self) -> State { State { x: self.x + 1 } }
+            fn bound(self) -> Bool { self.x < 2 }
+            fn step_bound(self, next: State) -> Bool { next.x < 2 }
+            fn safe(self) -> Bool { self.x < 3 }
+        }
+        fn g_prop() -> Temporal { guarantees(always(fn(s: State) { true }), always(State::safe)) }
+        fn e_prop() -> Temporal { exists_var h: Bool { always(State::safe) } }
+        fn f_prop() -> Temporal { forall_var h: Bool { always(State::safe) } }
+
+        model g_state { init = State::init; next = State::next; constraints = [State::bound]; properties = [g_prop]; }
+        model e_state { init = State::init; next = State::next; constraints = [State::bound]; properties = [e_prop]; }
+        model f_state { init = State::init; next = State::next; constraints = [State::bound]; properties = [f_prop]; }
+        model g_step  { init = State::init; next = State::next; step_constraints = [State::step_bound]; properties = [g_prop]; }
+        model e_step  { init = State::init; next = State::next; step_constraints = [State::step_bound]; properties = [e_prop]; }
+        model f_step  { init = State::init; next = State::next; step_constraints = [State::step_bound]; properties = [f_prop]; }
+    "#;
+    for model in ["g_state", "e_state", "f_state", "g_step", "e_step", "f_step"] {
+        let report = run_both_backends(src, model);
+        assert!(
+            matches!(&report.outcome, Outcome::Error { message, .. } if message.contains("constraints")),
+            "{model}: expected constraint refusal error, got {:?}",
+            report.outcome
+        );
+    }
+}

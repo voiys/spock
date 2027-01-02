@@ -46,6 +46,12 @@ pub(crate) fn check_model(model: &Model) -> Result<(), Error> {
         )
         .at(model.span));
     }
+    if !model.constraints.is_empty() || !model.step_constraints.is_empty() {
+        return Err(Error::new(
+            "the engine doesn't check `guarantees`, `exists_var`, or `forall_var` with state or step constraints",
+        )
+        .at(model.span));
+    }
     Ok(())
 }
 
