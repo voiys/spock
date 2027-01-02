@@ -64,8 +64,11 @@ fn classify(graph: &ExploredGraph, field: usize, end: usize, eof: &str) -> Resul
         return Err("replay assumptions failed".into());
     }
     if !graph.type_violations.is_empty()
+        || !graph.constrained_type_violations.is_empty()
         || !graph.step_property_violations.is_empty()
+        || !graph.constrained_step_property_violations.is_empty()
         || graph.invariant_violations.keys().any(|name| name != eof)
+        || graph.constrained_invariant_violations.keys().any(|name| name != eof)
     {
         return Ok(Verdict::Violated);
     }

@@ -119,9 +119,12 @@ fn assert_graphs_equal(a: &ExploredGraph, b: &ExploredGraph) {
     assert_eq!(a.stopped_reason, b.stopped_reason);
     assert_eq!(a.assumptions_failed, b.assumptions_failed);
     assert_eq!(a.invariant_violations, b.invariant_violations);
+    assert_eq!(a.constrained_invariant_violations, b.constrained_invariant_violations);
     assert_eq!(a.type_checks, b.type_checks);
     assert_eq!(a.type_violations, b.type_violations);
+    assert_eq!(a.constrained_type_violations, b.constrained_type_violations);
     assert_eq!(a.step_property_violations, b.step_property_violations);
+    assert_eq!(a.constrained_step_property_violations, b.constrained_step_property_violations);
     assert_eq!(a.state_depth, b.state_depth);
     assert_eq!(a.parent, b.parent);
     for u in 0..a.state_count() {
@@ -1897,5 +1900,113 @@ fn step_properties_are_checked_independently_without_order_masking() {
         assert_eq!(g.step_property_violations.get("State::sp_always_false"), Some(&(0, 200)));
         assert_eq!(g.step_property_violations.get("State::sp_crash"), Some(&(10, 210)));
         assert!(g.stopped_reason.is_none());
+    }
+}
+
+#[test]
+fn constrained_out_states_and_steps_still_check_types_invariants_and_step_properties() {
+    // Regression for T18: RFD0001 / Constraints.lean requires checking types, invariants, and
+    // step properties on boundary states/steps cut by `constraints` / `step_constraints`
+    // without storing or expanding those constrained-out states.
+    let src = r#"
+        struct State { x: 0..=2 }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action next(self) -> State { State { x: self.x + 1 } }
+            fn bound(self) -> Bool { self.x < 2 }
+            fn safe(self) -> Bool { self.x != 2 }
+            fn step_ok(self, next: State) -> Bool { next.x != 2 }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            constraints = [State::bound];
+            invariants = [State::safe];
+            step_properties = [State::step_ok];
+        }
+    "#;
+    let prog = load(src, "m");
+    for backend in [Backend::MachineCode, Backend::Vm] {
+        let g = assert_workers_parity(&prog, &GraphOptions { backend, ..Default::default() })
+            .expect("constrained graph");
+        assert_eq!(g.state_count(), 2, "{backend:?}: constrained-out x=2 must not be stored");
+        assert_eq!(g.deadlocks, 0);
+        assert!(g.invariant_violations.is_empty());
+        assert_eq!(g.constrained_invariant_violations.get("State::safe"), Some(&Some(1)));
+        assert!(g.step_property_violations.is_empty());
+        assert_eq!(g.constrained_step_property_violations.get("State::step_ok"), Some(&1));
+    }
+
+    // Constrained-out initial state failing invariant and type check (`None` parent).
+    let init_cut = r#"
+        struct State { x: 0..=1 }
+        impl State {
+            action init() -> State { any x in 0..=2 { State { x } } }
+            action next(self) -> State { self }
+            fn bound(self) -> Bool { self.x <= 1 }
+            fn safe(self) -> Bool { self.x != 2 }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            constraints = [State::bound];
+            invariants = [State::safe];
+        }
+    "#;
+    let ig = assert_workers_parity(&load(init_cut, "m"), &GraphOptions::default())
+        .expect("init cut");
+    assert_eq!(ig.state_count(), 2);
+    assert_eq!(ig.constrained_invariant_violations.get("State::safe"), Some(&None));
+    assert_eq!(ig.constrained_type_violations.get("State.x: 0..=1"), Some(&None));
+
+    // Wide frontier (200 parents) with same-level race between earlier constrained-out violation
+    // and later in-model violation (and reverse), plus `max_depth = Some(1)` boundary parity.
+    let race_src = r#"
+        struct State { id: Int, tag: 0..=5 }
+        impl State {
+            action init() -> State { any id in 0..200 { State { id, tag: 0 } } }
+            action next(self) -> State {
+                if self.id == 10 { State { id: self.id, tag: 9 } }
+                else if self.id == 150 { State { id: self.id, tag: 3 } }
+                else { State { id: self.id, tag: 1 } }
+            }
+            fn step_ok_c(self, next: State) -> Bool { next.tag <= 5 }
+            fn inv_a(self) -> Bool { self.tag != 9 && self.tag != 3 }
+            fn inv_b(self) -> Bool { self.tag != 1 && self.tag != 9 }
+            fn sp_race(self, next: State) -> Bool { next.tag != 9 && next.tag != 3 }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            step_constraints = [State::step_ok_c];
+            invariants = [State::inv_a, State::inv_b];
+            step_properties = [State::sp_race];
+            deadlock = false;
+        }
+    "#;
+    let race_prog = load(race_src, "m");
+    for backend in [Backend::MachineCode, Backend::Vm] {
+        let g = assert_workers_parity(&race_prog, &GraphOptions { backend, ..Default::default() })
+            .expect("race graph");
+        // inv_a first fails on constrained-out successor of parent 10 (before in-model parent 150).
+        assert!(g.invariant_violations.get("State::inv_a").is_none());
+        assert_eq!(g.constrained_invariant_violations.get("State::inv_a"), Some(&Some(10)));
+        // inv_b first fails on in-model successor of parent 0 (before constrained-out parent 10).
+        assert!(g.invariant_violations.get("State::inv_b").is_some());
+        assert!(g.constrained_invariant_violations.get("State::inv_b").is_none());
+        // Type check fails on constrained-out successor of parent 10.
+        assert_eq!(g.constrained_type_violations.get("State.tag: 0..=5"), Some(&Some(10)));
+        // Step property first fails on constrained-out step of parent 10.
+        assert_eq!(g.constrained_step_property_violations.get("State::sp_race"), Some(&10));
+
+        // At `max_depth = Some(1)`, `new_states` is empty yet constrained-out violations still match workers=1.
+        let gd = assert_workers_parity(
+            &race_prog,
+            &GraphOptions { backend, max_depth: Some(1), ..Default::default() },
+        )
+        .expect("max_depth=1 race graph");
+        assert_eq!(gd.constrained_invariant_violations.get("State::inv_a"), Some(&Some(10)));
+        assert_eq!(gd.constrained_type_violations.get("State.tag: 0..=5"), Some(&Some(10)));
+        assert_eq!(gd.constrained_step_property_violations.get("State::sp_race"), Some(&10));
     }
 }

@@ -126,12 +126,19 @@ pub struct ExploredGraph {
     pub assumptions_failed: Vec<String>,
     /// First violating state index per failed invariant name.
     pub invariant_violations: BTreeMap<String, u32>,
+    /// First violating constrained-out state per failed invariant name (`None` = constrained-out
+    /// initial state; `Some(parent_idx)` = constrained-out successor of `parent_idx`).
+    pub constrained_invariant_violations: BTreeMap<String, Option<u32>>,
     /// Names of all declared range/type checks evaluated on states, in declaration order.
     pub type_checks: Vec<String>,
     /// First violating state index per failed range/type check name.
     pub type_violations: BTreeMap<String, u32>,
+    /// First violating constrained-out state per failed range/type check name.
+    pub constrained_type_violations: BTreeMap<String, Option<u32>>,
     /// First violating `(from_idx, to_idx)` edge per failed step property name.
     pub step_property_violations: BTreeMap<String, (u32, u32)>,
+    /// First violating `from_idx` per failed step property on a constrained-out step.
+    pub constrained_step_property_violations: BTreeMap<String, u32>,
 }
 
 impl fmt::Debug for ExploredGraph {
@@ -198,10 +205,36 @@ impl ExploredGraph {
             stopped_reason: None,
             assumptions_failed: Vec::new(),
             invariant_violations: BTreeMap::new(),
+            constrained_invariant_violations: BTreeMap::new(),
             type_checks: Vec::new(),
             type_violations: BTreeMap::new(),
+            constrained_type_violations: BTreeMap::new(),
             step_property_violations: BTreeMap::new(),
+            constrained_step_property_violations: BTreeMap::new(),
         }
+    }
+
+    /// Whether invariant `name` failed on any explored or constrained-out state.
+    pub fn has_invariant_violation(&self, name: &str) -> bool {
+        self.invariant_violations.contains_key(name)
+            || self.constrained_invariant_violations.contains_key(name)
+    }
+
+    /// Whether type/range check `name` failed on any explored or constrained-out state.
+    pub fn has_type_violation(&self, name: &str) -> bool {
+        self.type_violations.contains_key(name)
+            || self.constrained_type_violations.contains_key(name)
+    }
+
+    /// Whether any type/range check failed on any explored or constrained-out state.
+    pub fn has_any_type_violation(&self) -> bool {
+        !self.type_violations.is_empty() || !self.constrained_type_violations.is_empty()
+    }
+
+    /// Whether step property `name` failed on any explored or constrained-out step.
+    pub fn has_step_property_violation(&self, name: &str) -> bool {
+        self.step_property_violations.contains_key(name)
+            || self.constrained_step_property_violations.contains_key(name)
     }
 
     /// Number of distinct reachable states in the explored graph.
@@ -942,9 +975,14 @@ struct KeptEntry {
 struct WorkerLevelOut {
     parents: Vec<ParentRecord>,
     edges: Vec<EdgeTarget>,
-    step_prop_fails: Vec<(u32, EdgeTarget)>,
+    /// `(sp_idx, Some(target))` for in-model step failures, `(sp_idx, None)` for constrained-out
+    /// step failures, recorded in `(succ_idx, sp_idx)` order within each parent.
+    step_prop_fails: Vec<(u32, Option<EdgeTarget>)>,
     type_fails: Vec<(u32, String)>,
     inv_fails: Vec<(u32, u32)>,
+    /// Constrained-out successor violations tagged by exact `(parent_u << 32) | succ_idx` position.
+    constrained_type_fails: Vec<(u64, String)>,
+    constrained_inv_fails: Vec<(u64, u32)>,
     kept: Vec<KeptEntry>,
     unchecked_budget_ids: Vec<LevelId>,
 }
@@ -956,6 +994,8 @@ impl WorkerLevelOut {
         self.step_prop_fails.clear();
         self.type_fails.clear();
         self.inv_fails.clear();
+        self.constrained_type_fails.clear();
+        self.constrained_inv_fails.clear();
         self.kept.clear();
         self.unchecked_budget_ids.clear();
     }
@@ -1305,6 +1345,44 @@ fn expand_level_worker<'s, H: Fn(&[Word]) -> u64 + Sync>(
                     return Err(Error::new("unexpected slotted-map overflow in graph exploration"));
                 }
                 if !in_model(compiled, checks, heap, Some(cur), succ)? {
+                    let Ok(succ_idx_u32) = u32::try_from(succ_idx) else {
+                        stop = ParentStop::Incomplete;
+                        return Ok(false);
+                    };
+                    let pos = (u64::from(u) << 32) | u64::from(succ_idx_u32);
+                    compiled.types.for_each_failing(heap.store, succ, |name| {
+                        out.constrained_type_fails.push((pos, name.to_owned()));
+                    });
+                    for (inv_idx, inv) in compiled.invariants.iter().enumerate() {
+                        if prior_inv_violated[inv_idx] {
+                            continue;
+                        }
+                        match checks.holds(heap, &inv.entry, succ, None) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                out.constrained_inv_fails.push((pos, inv_idx as u32));
+                            }
+                            Err(_) => {
+                                stop = ParentStop::Incomplete;
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    if succ != cur {
+                        for (sp_idx, sp) in compiled.step_property_checks.iter().enumerate() {
+                            if prior_step_violated[sp_idx] {
+                                continue;
+                            }
+                            match checks.holds(heap, &sp.entry, cur, Some(succ)) {
+                                Ok(true) => {}
+                                Ok(false) => out.step_prop_fails.push((sp_idx as u32, None)),
+                                Err(_) => {
+                                    stop = ParentStop::Incomplete;
+                                    return Ok(false);
+                                }
+                            }
+                        }
+                    }
                     return Ok(true);
                 }
 
@@ -1425,7 +1503,7 @@ fn expand_level_worker<'s, H: Fn(&[Word]) -> u64 + Sync>(
                         }
                         match checks.holds(heap, &sp.entry, cur, Some(succ)) {
                             Ok(true) => {}
-                            Ok(false) => out.step_prop_fails.push((sp_idx as u32, target)),
+                            Ok(false) => out.step_prop_fails.push((sp_idx as u32, Some(target))),
                             Err(_) => {
                                 // Do NOT lower `task.cut`: an earlier parent in this level may
                                 // already have falsified `sp`, making this error unreachable in
@@ -1542,47 +1620,96 @@ fn check_state_props<'s>(
     words: &[Word],
     checks: &mut Vm<'_, 's>,
     heap: &mut Heap<'s>,
-    type_violations: &mut BTreeMap<String, u32>,
-    invariant_violations: &mut BTreeMap<String, u32>,
+    st: &mut ExploreState,
 ) -> Result<(), String> {
     compiled.types.for_each_failing(heap.store, words, |name| {
-        type_violations.entry(name.to_owned()).or_insert(idx);
+        if !st.has_type(name) {
+            st.type_violations.insert(name.to_owned(), idx);
+        }
     });
     for inv in &compiled.invariants {
-        if invariant_violations.contains_key(&inv.name) {
+        if st.has_inv(&inv.name) {
             continue;
         }
         let held = checks
             .holds(heap, &inv.entry, words, None)
             .map_err(|e| format!("evaluating invariant {}: {}", inv.name, e.message))?;
         if !held {
-            invariant_violations.insert(inv.name.clone(), idx);
+            st.invariant_violations.insert(inv.name.clone(), idx);
         }
     }
     Ok(())
 }
 
-fn prior_violation_summary(
+/// Checks range types, invariants, and (for non-stuttering steps) step properties on a
+/// constrained-out state without adding it to the explored graph (RFD0001 / `Constraints.lean`).
+#[allow(clippy::too_many_arguments)]
+fn check_constrained_state_props<'s>(
     compiled: &Compiled,
-    assumptions_failed: &[String],
-    invariant_violations: &BTreeMap<String, u32>,
-    type_violations: &BTreeMap<String, u32>,
-    step_property_violations: &BTreeMap<String, (u32, u32)>,
-    deadlocks: u64,
-) -> Option<String> {
-    if let Some(name) = assumptions_failed.first() {
+    parent_u: Option<u32>,
+    cur: Option<&[Word]>,
+    succ: &[Word],
+    checks: &mut Vm<'_, 's>,
+    heap: &mut Heap<'s>,
+    st: &mut ExploreState,
+) -> Result<(), String> {
+    compiled.types.for_each_failing(heap.store, succ, |name| {
+        if !st.has_type(name) {
+            st.constrained_type_violations.insert(name.to_owned(), parent_u);
+        }
+    });
+    for inv in &compiled.invariants {
+        if st.has_inv(&inv.name) {
+            continue;
+        }
+        let held = checks
+            .holds(heap, &inv.entry, succ, None)
+            .map_err(|e| format!("evaluating invariant {}: {}", inv.name, e.message))?;
+        if !held {
+            st.constrained_invariant_violations.insert(inv.name.clone(), parent_u);
+        }
+    }
+    if let (Some(u), Some(cur)) = (parent_u, cur)
+        && succ != cur
+    {
+        for sp in &compiled.step_property_checks {
+            if st.has_step(&sp.name) {
+                continue;
+            }
+            let held = checks
+                .holds(heap, &sp.entry, cur, Some(succ))
+                .map_err(|e| format!("evaluating step property {}: {}", sp.name, e.message))?;
+            if !held {
+                st.constrained_step_property_violations.insert(sp.name.clone(), u);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn prior_violation_summary(compiled: &Compiled, st: &ExploreState) -> Option<String> {
+    if let Some(name) = st.assumptions_failed.first() {
         return Some(format!("assumption `{name}` violated"));
     }
-    if let Some(name) = invariant_violations.keys().next() {
+    if let Some(name) =
+        st.invariant_violations.keys().chain(st.constrained_invariant_violations.keys()).next()
+    {
         return Some(format!("invariant `{name}` violated"));
     }
-    if let Some(name) = type_violations.keys().next() {
+    if let Some(name) =
+        st.type_violations.keys().chain(st.constrained_type_violations.keys()).next()
+    {
         return Some(format!("type/range `{name}` violated"));
     }
-    if let Some(name) = step_property_violations.keys().next() {
+    if let Some(name) = st
+        .step_property_violations
+        .keys()
+        .chain(st.constrained_step_property_violations.keys())
+        .next()
+    {
         return Some(format!("step property `{name}` violated"));
     }
-    if compiled.deadlock && deadlocks > 0 {
+    if compiled.deadlock && st.deadlocks > 0 {
         return Some("deadlock reached".to_owned());
     }
     None
@@ -1701,8 +1828,11 @@ struct ExploreState {
     succ_targets: Vec<u32>,
     assumptions_failed: Vec<String>,
     invariant_violations: BTreeMap<String, u32>,
+    constrained_invariant_violations: BTreeMap<String, Option<u32>>,
     type_violations: BTreeMap<String, u32>,
+    constrained_type_violations: BTreeMap<String, Option<u32>>,
     step_property_violations: BTreeMap<String, (u32, u32)>,
+    constrained_step_property_violations: BTreeMap<String, u32>,
     generated: u64,
     deadlocks: u64,
     deadlock_states: Vec<u32>,
@@ -1712,6 +1842,24 @@ struct ExploreState {
 }
 
 impl ExploreState {
+    #[inline]
+    fn has_inv(&self, name: &str) -> bool {
+        self.invariant_violations.contains_key(name)
+            || self.constrained_invariant_violations.contains_key(name)
+    }
+
+    #[inline]
+    fn has_type(&self, name: &str) -> bool {
+        self.type_violations.contains_key(name)
+            || self.constrained_type_violations.contains_key(name)
+    }
+
+    #[inline]
+    fn has_step(&self, name: &str) -> bool {
+        self.step_property_violations.contains_key(name)
+            || self.constrained_step_property_violations.contains_key(name)
+    }
+
     fn truncate(&mut self, reason: String) {
         self.truncated = true;
         self.truncation_reason = Some(reason);
@@ -1722,14 +1870,7 @@ impl ExploreState {
         compiled: &Compiled,
         err_msg: String,
     ) -> Result<ParentStepOutcome, String> {
-        if let Some(prior) = prior_violation_summary(
-            compiled,
-            &self.assumptions_failed,
-            &self.invariant_violations,
-            &self.type_violations,
-            &self.step_property_violations,
-            self.deadlocks,
-        ) {
+        if let Some(prior) = prior_violation_summary(compiled, self) {
             let reason =
                 format!("stopped during post-violation exploration (after {prior}): {err_msg}");
             self.truncate(reason.clone());
@@ -1780,6 +1921,12 @@ fn expand_single_parent<'s>(
             return Err(Error::new("unexpected slotted-map overflow in graph exploration"));
         }
         if !in_model(compiled, checks, heap, Some(cur), succ)? {
+            if let Err(e) =
+                check_constrained_state_props(compiled, Some(u), Some(cur), succ, checks, heap, st)
+            {
+                step_err = Some(e);
+                return Ok(false);
+            }
             return Ok(true);
         }
 
@@ -1804,15 +1951,7 @@ fn expand_single_parent<'s>(
             st.seen.insert(succ, key, idx, h, hash_fn);
             st.state_depth.push(cur_depth + 1);
             st.parent.push(Some((u, action)));
-            if let Err(e) = check_state_props(
-                compiled,
-                idx,
-                succ,
-                checks,
-                heap,
-                &mut st.type_violations,
-                &mut st.invariant_violations,
-            ) {
+            if let Err(e) = check_state_props(compiled, idx, succ, checks, heap, st) {
                 step_err = Some(e);
                 return Ok(false);
             }
@@ -1824,7 +1963,7 @@ fn expand_single_parent<'s>(
         // Check each step property independently on non-stuttering transitions.
         if succ != cur.as_slice() {
             for sp in &compiled.step_property_checks {
-                if st.step_property_violations.contains_key(&sp.name) {
+                if st.has_step(&sp.name) {
                     continue;
                 }
                 match checks.holds(heap, &sp.entry, cur, Some(succ)) {
@@ -1891,6 +2030,7 @@ fn commit_state_global_id(global_id: u32) -> Result<NonZeroU32, String> {
     NonZeroU32::new(global_id).ok_or_else(|| "parallel level state id must be non-zero".to_owned())
 }
 
+#[cfg(test)]
 fn merge_first_violation(
     map: &mut BTreeMap<String, u32>,
     name: String,
@@ -2136,47 +2276,148 @@ fn commit_parallel_level<'s>(
                 kept_actions.get(&id).copied().unwrap_or_else(|| level_table.entry_action(id));
             st.parent.push(Some((parent_u, action)));
         }
+    }
 
-        // Merge first type and invariant violations by exact minimum `global_id`.
+    // Merge first type and invariant violations across BOTH in-model new states AND
+    // constrained-out boundary states (including when `new_states` is empty, e.g. at `max_depth`),
+    // ordered strictly by minimum sequential discovery position `(parent_u << 32) | succ_idx`.
+    #[derive(Clone, Copy)]
+    enum LevelViolation {
+        InModel(u32),
+        Constrained(u32),
+    }
+    let mut level_type_wins: BTreeMap<String, (u64, LevelViolation)> = BTreeMap::new();
+    let mut level_inv_wins: BTreeMap<u32, (u64, LevelViolation)> = BTreeMap::new();
+    let record_win_name = |map: &mut BTreeMap<String, (u64, LevelViolation)>,
+                           name: String,
+                           pos: u64,
+                           loc: LevelViolation| {
+        map.entry(name)
+            .and_modify(|prev| {
+                if pos < prev.0 {
+                    *prev = (pos, loc);
+                }
+            })
+            .or_insert((pos, loc));
+    };
+    let record_win_inv = |map: &mut BTreeMap<u32, (u64, LevelViolation)>,
+                          inv_idx: u32,
+                          pos: u64,
+                          loc: LevelViolation| {
+        map.entry(inv_idx)
+            .and_modify(|prev| {
+                if pos < prev.0 {
+                    *prev = (pos, loc);
+                }
+            })
+            .or_insert((pos, loc));
+    };
+
+    if !new_states.is_empty() {
         for (w, wout) in worker_outs.iter().enumerate() {
             for (local_idx, name) in &wout.type_fails {
                 let id = LevelId::new(w, *local_idx as usize);
                 if replaced_type_ids.contains(&id) {
                     continue;
                 }
-                merge_first_violation(
-                    &mut st.type_violations,
-                    name.clone(),
-                    level_to_global[w][*local_idx as usize],
-                );
+                if let Some(nz) = level_to_global[w][*local_idx as usize] {
+                    record_win_name(
+                        &mut level_type_wins,
+                        name.clone(),
+                        level_table.mark(id),
+                        LevelViolation::InModel(nz.get()),
+                    );
+                }
             }
             for &(local_idx, inv_idx) in &wout.inv_fails {
                 let id = LevelId::new(w, local_idx as usize);
                 if replaced_inv_ids.contains(&id) {
                     continue;
                 }
-                let inv_name = &compiled.invariants[inv_idx as usize].name;
-                merge_first_violation(
-                    &mut st.invariant_violations,
-                    inv_name.clone(),
-                    level_to_global[w][local_idx as usize],
-                );
+                if let Some(nz) = level_to_global[w][local_idx as usize] {
+                    record_win_inv(
+                        &mut level_inv_wins,
+                        inv_idx,
+                        level_table.mark(id),
+                        LevelViolation::InModel(nz.get()),
+                    );
+                }
             }
         }
         for (id, name) in override_type_fails {
-            merge_first_violation(
-                &mut st.type_violations,
-                name,
-                level_to_global[id.worker()][id.index()],
-            );
+            if let Some(nz) = level_to_global[id.worker()][id.index()] {
+                record_win_name(
+                    &mut level_type_wins,
+                    name,
+                    level_table.mark(id),
+                    LevelViolation::InModel(nz.get()),
+                );
+            }
         }
         for (id, inv_idx) in override_inv_fails {
-            let inv_name = &compiled.invariants[inv_idx as usize].name;
-            merge_first_violation(
-                &mut st.invariant_violations,
-                inv_name.clone(),
-                level_to_global[id.worker()][id.index()],
-            );
+            if let Some(nz) = level_to_global[id.worker()][id.index()] {
+                record_win_inv(
+                    &mut level_inv_wins,
+                    inv_idx,
+                    level_table.mark(id),
+                    LevelViolation::InModel(nz.get()),
+                );
+            }
+        }
+    }
+
+    for wout in worker_outs.iter() {
+        for (pos, name) in &wout.constrained_type_fails {
+            let parent_u = (*pos >> 32) as u32;
+            let p_win = (parent_u as usize) - level_start;
+            if p_win < fast_end {
+                record_win_name(
+                    &mut level_type_wins,
+                    name.clone(),
+                    *pos,
+                    LevelViolation::Constrained(parent_u),
+                );
+            }
+        }
+        for &(pos, inv_idx) in &wout.constrained_inv_fails {
+            let parent_u = (pos >> 32) as u32;
+            let p_win = (parent_u as usize) - level_start;
+            if p_win < fast_end {
+                record_win_inv(
+                    &mut level_inv_wins,
+                    inv_idx,
+                    pos,
+                    LevelViolation::Constrained(parent_u),
+                );
+            }
+        }
+    }
+
+    for (name, (_, loc)) in level_type_wins {
+        if st.has_type(&name) {
+            continue;
+        }
+        match loc {
+            LevelViolation::InModel(global_id) => {
+                st.type_violations.insert(name, global_id);
+            }
+            LevelViolation::Constrained(parent_u) => {
+                st.constrained_type_violations.insert(name, Some(parent_u));
+            }
+        }
+    }
+    for (inv_idx, (_, loc)) in level_inv_wins {
+        let inv_name = &compiled.invariants[inv_idx as usize].name;
+        if st.has_inv(inv_name) {
+            continue;
+        }
+        match loc {
+            LevelViolation::InModel(global_id) => {
+                st.invariant_violations.insert(inv_name.clone(), global_id);
+            }
+            LevelViolation::Constrained(parent_u) => {
+                st.constrained_invariant_violations.insert(inv_name.clone(), Some(parent_u));
+            }
         }
     }
 
@@ -2213,15 +2454,27 @@ fn commit_parallel_level<'s>(
         if rec.step_fail_len > 0 {
             let fails =
                 &wout.step_prop_fails[rec.step_fail_start..rec.step_fail_start + rec.step_fail_len];
-            for &(sp_idx, e) in fails {
-                let target = match e.as_level() {
-                    Some(id) => level_to_global[id.worker()][id.index()]
-                        .map(NonZeroU32::get)
-                        .ok_or_else(|| "missing global id for committed level state".to_owned())?,
-                    None => e.as_prior(),
-                };
+            for &(sp_idx, target_opt) in fails {
                 let sp_name = &compiled.step_property_checks[sp_idx as usize].name;
-                st.step_property_violations.entry(sp_name.clone()).or_insert((u, target));
+                if st.has_step(sp_name) {
+                    continue;
+                }
+                match target_opt {
+                    Some(e) => {
+                        let target = match e.as_level() {
+                            Some(id) => level_to_global[id.worker()][id.index()]
+                                .map(NonZeroU32::get)
+                                .ok_or_else(|| {
+                                    "missing global id for committed level state".to_owned()
+                                })?,
+                            None => e.as_prior(),
+                        };
+                        st.step_property_violations.insert(sp_name.clone(), (u, target));
+                    }
+                    None => {
+                        st.constrained_step_property_violations.insert(sp_name.clone(), u);
+                    }
+                }
             }
         }
 
@@ -2394,8 +2647,11 @@ fn explore_here_with_hash_stats(
         succ_targets: Vec::new(),
         assumptions_failed,
         invariant_violations: BTreeMap::new(),
+        constrained_invariant_violations: BTreeMap::new(),
         type_violations: BTreeMap::new(),
+        constrained_type_violations: BTreeMap::new(),
         step_property_violations: BTreeMap::new(),
+        constrained_step_property_violations: BTreeMap::new(),
         generated: 0,
         deadlocks: 0,
         deadlock_states: Vec::new(),
@@ -2425,6 +2681,18 @@ fn explore_here_with_hash_stats(
             return Err(Error::new("unexpected slotted-map overflow in graph exploration"));
         }
         if !in_model(&compiled, &mut checks, heap, None, state)? {
+            if let Err(e) = check_constrained_state_props(
+                &compiled,
+                None,
+                None,
+                state,
+                &mut checks,
+                heap,
+                &mut st,
+            ) {
+                init_err = Some(e);
+                return Ok(false);
+            }
             return Ok(true);
         }
         let key =
@@ -2442,15 +2710,7 @@ fn explore_here_with_hash_stats(
             st.seen.insert(state, key, idx, h, &hash_fn);
             st.state_depth.push(1);
             st.parent.push(None);
-            if let Err(e) = check_state_props(
-                &compiled,
-                idx,
-                state,
-                &mut checks,
-                heap,
-                &mut st.type_violations,
-                &mut st.invariant_violations,
-            ) {
+            if let Err(e) = check_state_props(&compiled, idx, state, &mut checks, heap, &mut st) {
                 init_err = Some(e);
                 return Ok(false);
             }
@@ -2564,12 +2824,12 @@ fn explore_here_with_hash_stats(
                 let prior_inv_violated: Vec<bool> = compiled
                     .invariants
                     .iter()
-                    .map(|inv| st.invariant_violations.contains_key(&inv.name))
+                    .map(|inv| st.has_inv(&inv.name))
                     .collect();
                 let prior_step_violated: Vec<bool> = compiled
                     .step_property_checks
                     .iter()
-                    .map(|sp| st.step_property_violations.contains_key(&sp.name))
+                    .map(|sp| st.has_step(&sp.name))
                     .collect();
 
                 let task = Arc::new(ParallelLevelTask {
@@ -2743,9 +3003,12 @@ fn explore_here_with_hash_stats(
             stopped_reason: st.stopped_reason,
             assumptions_failed: st.assumptions_failed,
             invariant_violations: st.invariant_violations,
+            constrained_invariant_violations: st.constrained_invariant_violations,
             type_checks,
             type_violations: st.type_violations,
+            constrained_type_violations: st.constrained_type_violations,
             step_property_violations: st.step_property_violations,
+            constrained_step_property_violations: st.constrained_step_property_violations,
         },
         promoted,
     ))
@@ -2845,11 +3108,23 @@ mod tests {
         assert_eq!(a.stopped_reason, b.stopped_reason, "stopped_reason differs");
         assert_eq!(a.assumptions_failed, b.assumptions_failed, "assumptions_failed differ");
         assert_eq!(a.invariant_violations, b.invariant_violations, "invariant_violations differ");
+        assert_eq!(
+            a.constrained_invariant_violations, b.constrained_invariant_violations,
+            "constrained_invariant_violations differ"
+        );
         assert_eq!(a.type_checks, b.type_checks, "type_checks differ");
         assert_eq!(a.type_violations, b.type_violations, "type_violations differ");
         assert_eq!(
+            a.constrained_type_violations, b.constrained_type_violations,
+            "constrained_type_violations differ"
+        );
+        assert_eq!(
             a.step_property_violations, b.step_property_violations,
             "step_property_violations differ"
+        );
+        assert_eq!(
+            a.constrained_step_property_violations, b.constrained_step_property_violations,
+            "constrained_step_property_violations differ"
         );
     }
 
@@ -3020,9 +3295,12 @@ model m {
         assert_eq!(a.stopped_reason, b.stopped_reason);
         assert_eq!(a.assumptions_failed, b.assumptions_failed);
         assert_eq!(a.invariant_violations, b.invariant_violations);
+        assert_eq!(a.constrained_invariant_violations, b.constrained_invariant_violations);
         assert_eq!(a.type_checks, b.type_checks);
         assert_eq!(a.type_violations, b.type_violations);
+        assert_eq!(a.constrained_type_violations, b.constrained_type_violations);
         assert_eq!(a.step_property_violations, b.step_property_violations);
+        assert_eq!(a.constrained_step_property_violations, b.constrained_step_property_violations);
         for u in 0..a.state_count() {
             assert_eq!(a.successors(u), b.successors(u), "successors differ at state {u}");
             assert_eq!(a.depth_of(u), b.depth_of(u), "depth differs at state {u}");
@@ -3429,8 +3707,11 @@ model m { init = State::init; next = State::next; }
             succ_targets: Vec::new(),
             assumptions_failed: Vec::new(),
             invariant_violations: BTreeMap::new(),
+            constrained_invariant_violations: BTreeMap::new(),
             type_violations: BTreeMap::new(),
+            constrained_type_violations: BTreeMap::new(),
             step_property_violations: BTreeMap::new(),
+            constrained_step_property_violations: BTreeMap::new(),
             generated: 0,
             deadlocks: 0,
             deadlock_states: Vec::new(),

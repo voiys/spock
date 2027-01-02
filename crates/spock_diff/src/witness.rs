@@ -84,7 +84,7 @@ pub fn evaluate_properties_with_workers(
     // Invariants.
     for &fn_id in &prog.model.invariants {
         let name = prog.fns[fn_id.index()].name.clone();
-        let status = if graph.invariant_violations.contains_key(&name) {
+        let status = if graph.has_invariant_violation(&name) {
             PropertyStatus::Fail
         } else if complete {
             PropertyStatus::Pass
@@ -95,14 +95,14 @@ pub fn evaluate_properties_with_workers(
     }
 
     // Type/range violations (only inserted when violated, since every field has an implicit TypeOK).
-    for name in graph.type_violations.keys() {
+    for name in graph.type_violations.keys().chain(graph.constrained_type_violations.keys()) {
         out.insert(format!("TypeOK({name})"), ("type".to_owned(), PropertyStatus::Fail));
     }
 
     // Step properties.
     for &fn_id in &prog.model.step_properties {
         let name = prog.fns[fn_id.index()].name.clone();
-        let status = if graph.step_property_violations.contains_key(&name) {
+        let status = if graph.has_step_property_violation(&name) {
             PropertyStatus::Fail
         } else if complete {
             PropertyStatus::Pass

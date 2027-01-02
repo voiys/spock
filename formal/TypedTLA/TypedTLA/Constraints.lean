@@ -138,4 +138,50 @@ theorem naive_prefilter_unsound_witness :
   | init hi _ => exact hi
   | step _ hr hc => rcases hr with ⟨_, rfl⟩; omega
 
+/-- Non-stuttering transitions visited and checked for step properties under `(C_st, C_step)`
+    (including boundary steps where `C_step` or `C_st` first turns false, matching T18). -/
+inductive ConstrainedVisitedStep {S : Type}
+    (I : S → Prop) (R : S → S → Prop) (C_st : S → Prop) (C_step : S → S → Prop) :
+    S → S → Prop where
+  | step {s s'} :
+      ConstrainedExpandable I R C_st C_step s →
+      R s s' → s ≠ s' →
+      ConstrainedVisitedStep I R C_st C_step s s'
+
+/-- **Soundness of Constrained Step Checking (`constrainedVisitedStep_sound`, T18):**
+    Every non-stuttering step checked under constraints originates from a genuinely
+    reachable state and is a real non-stuttering transition of `(I, R)`. -/
+theorem constrainedVisitedStep_sound {S : Type} {I : S → Prop} {R : S → S → Prop}
+    {C_st : S → Prop} {C_step : S → S → Prop} {s s' : S}
+    (h : ConstrainedVisitedStep I R C_st C_step s s') :
+    Reachable I R s ∧ R s s' ∧ s ≠ s' := by
+  cases h with
+  | step hexp hr hne => exact ⟨constrained_sound.1 _ hexp, hr, hne⟩
+
+/-- Naive step pre-filtering (`NaiveStepVisited`: dropping steps with `¬ C_step s s'` before
+    evaluating step properties) hides a 1-step reachable step-property violation. -/
+inductive NaivePrefilterStep {S : Type}
+    (I : S → Prop) (R : S → S → Prop) (C_st : S → Prop) (C_step : S → S → Prop) :
+    S → S → Prop where
+  | step {s s'} :
+      ConstrainedExpandable I R C_st C_step s →
+      R s s' → C_step s s' → s ≠ s' →
+      NaivePrefilterStep I R C_st C_step s s'
+
+/-- **Step-Constraint Pre-Filter Counterexample (`naive_step_prefilter_unsound_witness`, T18):**
+    On `0 → 1` with `C_step _ s' := s' < 1` and step property `SP _ s' := s' = 0`,
+    `ConstrainedVisitedStep` catches `¬ SP 0 1`, whereas naive pre-filtering passes vacuously. -/
+theorem naive_step_prefilter_unsound_witness :
+    let I : Nat → Prop := (· = 0)
+    let R : Nat → Nat → Prop := fun a b => a = 0 ∧ b = 1
+    let C_st : Nat → Prop := fun _ => True
+    let C_step : Nat → Nat → Prop := fun _ b => b < 1
+    let SP : Nat → Nat → Prop := fun _ b => b = 0
+    (ConstrainedVisitedStep I R C_st C_step 0 1 ∧ ¬ SP 0 1) ∧
+    (∀ s s', NaivePrefilterStep I R C_st C_step s s' → SP s s') := by
+  refine ⟨⟨.step (.init rfl trivial) ⟨rfl, rfl⟩ (by omega), by omega⟩, ?_⟩
+  intro s s' h
+  cases h with
+  | step _ hr hstep _ => rcases hr with ⟨_, rfl⟩; omega
+
 end TypedTLA
