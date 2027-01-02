@@ -115,6 +115,9 @@ fn diff_properties(a: &Program, b: &Program) -> AddedRemovedDiff {
         for &id in &p.model.invariants {
             set.insert(p.fns[id.index()].name.clone());
         }
+        for &id in &p.model.inductive {
+            set.insert(p.fns[id.index()].name.clone());
+        }
         for &id in &p.model.step_properties {
             set.insert(p.fns[id.index()].name.clone());
         }

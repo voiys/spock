@@ -611,3 +611,122 @@ fn implicit_type_ok_distinguishes_failing_and_passing_sides() {
         })
     );
 }
+
+#[test]
+fn inductive_invariants_and_temporal_recheck_outcomes_are_sound() {
+    // Regression for T20: `model.inductive` must be reported and compared in `spock diff`,
+    // cleared during isolated temporal property rechecks, and temporal rechecks must never
+    // attribute an unrelated `TypeOK` violation to the temporal property under test.
+    let ind_a = r#"
+        struct State { x: 0..=2 }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action next(self) -> State { require self.x == 0; State { x: 1 } }
+            fn my_ind(self) -> Bool { self.x == 0 }
+            fn always_ok() -> Temporal { always(fn(s: State) { s.x >= 0 }) }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            inductive = [State::my_ind];
+            properties = [State::always_ok];
+            deadlock = false;
+        }
+    "#;
+    let ind_b = r#"
+        struct State { x: 0..=2 }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action next(self) -> State { require self.x == 0; State { x: 1 } }
+            fn my_ind(self) -> Bool { self.x <= 1 }
+            fn always_ok() -> Temporal { always(fn(s: State) { s.x >= 0 }) }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            inductive = [State::my_ind];
+            properties = [State::always_ok];
+            deadlock = false;
+        }
+    "#;
+    let r = &diff_spock_strs(ind_a, ind_b, &DiffOptions::default())[0];
+    assert_eq!(r.verdict, Verdict::Differs);
+    assert_eq!(
+        r.witness,
+        Some(Witness::Property { formula: "State::my_ind".into(), side: "b".into() })
+    );
+    assert!(r.properties.iter().any(|p| p.name == "State::my_ind"
+        && p.kind == "inductive"
+        && p.a == spock_diff::PropertyStatus::Fail
+        && p.b == spock_diff::PropertyStatus::Pass));
+    assert!(r.properties.iter().any(|p| p.name == "State::always_ok"
+        && p.a == spock_diff::PropertyStatus::Pass
+        && p.b == spock_diff::PropertyStatus::Pass));
+
+    // TypeOK failure must not poison `always(true)` into `Fail`: it stays `Unknown` while
+    // aggregate `TypeOK` distinguishes the two sides.
+    let temp_a = r#"
+        struct State { x: 0..=1 }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action next(self) -> State { require self.x == 0; State { x: 2 } }
+            fn always_ok() -> Temporal { always(fn(s: State) { s.x >= 0 }) }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            properties = [State::always_ok];
+            deadlock = false;
+        }
+    "#;
+    let temp_b = r#"
+        struct State { x: 0..=2 }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action next(self) -> State { require self.x == 0; State { x: 2 } }
+            fn always_ok() -> Temporal { always(fn(s: State) { s.x >= 0 }) }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            properties = [State::always_ok];
+            deadlock = false;
+        }
+    "#;
+    let rt = &diff_spock_strs(temp_a, temp_b, &DiffOptions::default())[0];
+    assert_eq!(rt.verdict, Verdict::Differs);
+    assert_eq!(
+        rt.witness,
+        Some(Witness::Property { formula: "TypeOK".into(), side: "b".into() })
+    );
+    assert!(rt.properties.iter().any(|p| p.name == "State::always_ok"
+        && p.a == spock_diff::PropertyStatus::Unknown
+        && p.b == spock_diff::PropertyStatus::Pass));
+
+    // Genuine failing safety temporal property (`always(self.x == 0)`, lowered to
+    // `Outcome::InvariantViolated { name: "State::p" }`) must still report `Fail`.
+    let always_fail = r#"
+        struct State { x: 0..=2 }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action next(self) -> State { require self.x == 0; State { x: 1 } }
+            fn p() -> Temporal { always(fn(s: State) { s.x == 0 }) }
+        }
+        model m { init = State::init; next = State::next; properties = [State::p]; deadlock = false; }
+    "#;
+    let always_pass = r#"
+        struct State { x: 0..=2 }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action next(self) -> State { require self.x == 0; State { x: 1 } }
+            fn p() -> Temporal { always(fn(s: State) { s.x <= 1 }) }
+        }
+        model m { init = State::init; next = State::next; properties = [State::p]; deadlock = false; }
+    "#;
+    let rp = &diff_spock_strs(always_fail, always_pass, &DiffOptions::default())[0];
+    assert_eq!(rp.verdict, Verdict::Differs);
+    assert_eq!(
+        rp.witness,
+        Some(Witness::Property { formula: "State::p".into(), side: "b".into() })
+    );
+}

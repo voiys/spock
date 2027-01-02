@@ -94,6 +94,22 @@ pub fn evaluate_properties_with_workers(
         out.insert(name, ("invariant".to_owned(), status));
     }
 
+    // Inductive invariants (already checked during `explore_graph`).
+    for &fn_id in &prog.model.inductive {
+        let name = prog.fns[fn_id.index()].name.clone();
+        if out.contains_key(&name) {
+            continue;
+        }
+        let status = if graph.has_invariant_violation(&name) {
+            PropertyStatus::Fail
+        } else if complete {
+            PropertyStatus::Pass
+        } else {
+            PropertyStatus::Unknown
+        };
+        out.insert(name, ("inductive".to_owned(), status));
+    }
+
     // Implicit TypeOK checks for every declared range-bearing state field plus model-level
     // aggregate `TypeOK` (so mismatched range bounds like `0..=1` vs `0..=2` or `Int` still
     // distinguish a failing side from a passing side).
@@ -143,21 +159,23 @@ pub fn evaluate_properties_with_workers(
                 single.model.deadlock = false;
                 single.model.assumptions.clear();
                 single.model.invariants.clear();
+                single.model.inductive.clear();
                 single.model.step_properties.clear();
                 single.model.properties = vec![prop.clone()];
                 let mut opts = EngineOptions::exact();
                 opts.max_distinct = Some(max_states);
                 opts.workers = engine_workers;
                 let report = spock_engine::check(&single, &opts);
-                match report.outcome {
-                    Outcome::Ok => PropertyStatus::Pass,
-                    Outcome::TemporalViolated { .. }
-                    | Outcome::InvariantViolated { .. }
-                    | Outcome::PropertyViolated { .. } => PropertyStatus::Fail,
-                    Outcome::Deadlock { .. }
-                    | Outcome::AssumptionViolated { .. }
-                    | Outcome::ContractViolated { .. }
-                    | Outcome::Error { .. } => PropertyStatus::Unknown,
+                match &report.outcome {
+                    Outcome::Ok if report.unchecked.is_empty() => PropertyStatus::Pass,
+                    Outcome::TemporalViolated { name, .. }
+                    | Outcome::InvariantViolated { name, .. }
+                    | Outcome::PropertyViolated { name, .. }
+                        if name == &prop.name =>
+                    {
+                        PropertyStatus::Fail
+                    }
+                    _ => PropertyStatus::Unknown,
                 }
             };
             out.insert(prop.name.clone(), ("temporal".to_owned(), status));
