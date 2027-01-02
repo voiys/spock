@@ -589,3 +589,53 @@ model m {{ init = App::init; next = App::next; }}"
     assert!(prog.is_total_action(spock_ir::ActionId(put_id)));
     assert!(!prog.is_total_action(spock_ir::ActionId(take_id)));
 }
+
+#[test]
+fn spec_fn_isolation_propagates_through_constants_holding_closures_and_fn_refs() {
+    // Regression for T29: `spec fn` usage stored in a constant (directly, via closure,
+    // chained constant, container constant, or helper function) must be rejected inside actions,
+    // while clean constants and invariant uses of `spec fn` constants stay allowed.
+    let base = r#"
+        struct State { x: 0..=1 }
+        spec fn secret(s: State) -> 0..=1 { s.x }
+        fn normal(s: State) -> 0..=1 { s.x }
+        const F: fn(State) -> 0..=1 = secret;
+        const F_CL: fn(State) -> 0..=1 = fn(s: State) { secret(s) };
+        const F2: fn(State) -> 0..=1 = F;
+        const FS: Seq<fn(State) -> 0..=1> = [secret];
+        const CLEAN: fn(State) -> 0..=1 = normal;
+        fn call_f(s: State) -> 0..=1 { F(s) }
+    "#;
+
+    for (label, body) in [
+        ("direct fn-ref const", "Self { x: F(self) }"),
+        ("closure const", "Self { x: F_CL(self) }"),
+        ("chained const", "Self { x: F2(self) }"),
+        ("seq const", "Self { x: FS[0](self) }"),
+        ("helper calling const", "Self { x: call_f(self) }"),
+    ] {
+        let src = format!(
+            "{base}
+             impl State {{
+                 action init() -> State {{ State {{ x: 0 }} }}
+                 action next(self) -> State {{ {body} }}
+             }}
+             model m {{ init = State::init; next = State::next; }}"
+        );
+        let e = err(&src, None);
+        assert!(e.contains("spec fn"), "{label}: {e}");
+    }
+
+    let ok_src = format!(
+        "{base}
+         impl State {{
+             action init() -> State {{ State {{ x: 0 }} }}
+             action next(self) -> State {{ Self {{ x: CLEAN(self) }} }}
+             fn inv(self) -> Bool {{ F(self) == self.x }}
+         }}
+         model m {{ init = State::init; next = State::next; invariants = [State::inv]; }}"
+    );
+    let file = spock_syntax::parse(&ok_src).expect("parses");
+    let prog = spock_types::lower(&file, "test.spock", None).expect("clean const allowed");
+    prog.validate().expect("validates");
+}

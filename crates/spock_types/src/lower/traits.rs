@@ -1270,13 +1270,46 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Propagates `spec fn` usage across the function call graph (including defunctionalized
-    /// closure and fn-ref arms) and rejects any `action` that calls or constructs one.
+    /// closure/fn-ref arms and constants) and rejects any `action` that calls or uses one.
     pub(super) fn check_spec_fn_isolation(&self) -> R<()> {
         if self.spec_fns.is_empty() {
             return Ok(());
         }
+        fn ty_contains_def(
+            p: &ir::Program,
+            ty: Ty,
+            defs: &HashSet<TypeId>,
+            seen: &mut HashSet<Ty>,
+        ) -> bool {
+            if !seen.insert(ty) {
+                return false;
+            }
+            match p.ty(ty) {
+                Type::Set(e) | Type::Seq(e) => ty_contains_def(p, *e, defs, seen),
+                Type::Map(k, v) => {
+                    ty_contains_def(p, *k, defs, seen) || ty_contains_def(p, *v, defs, seen)
+                }
+                Type::Tuple(es) => es.iter().any(|&e| ty_contains_def(p, e, defs, seen)),
+                Type::Def(id) => {
+                    if defs.contains(id) {
+                        return true;
+                    }
+                    match &p.def(*id).kind {
+                        TypeDefKind::Struct(fields) => {
+                            fields.iter().any(|f| ty_contains_def(p, f.ty, defs, seen))
+                        }
+                        TypeDefKind::Variant(ctors) => ctors
+                            .iter()
+                            .any(|c| c.fields.iter().any(|f| ty_contains_def(p, f.ty, defs, seen))),
+                        TypeDefKind::Atoms(_) | TypeDefKind::Abstract => false,
+                    }
+                }
+                _ => false,
+            }
+        }
         let mut reaches_spec = self.spec_fns.clone();
         let mut spec_ctors: HashSet<(TypeId, u32)> = HashSet::new();
+        let mut spec_consts: HashSet<ir::ConstId> = HashSet::new();
         loop {
             let mut changed = false;
             for (idx, f) in self.program.fns.iter().enumerate() {
@@ -1292,6 +1325,9 @@ impl<'a> Lowerer<'a> {
                                 uses_spec = true;
                             }
                             ir::ExprKind::Ctor(t, c, _) if spec_ctors.contains(&(t, c)) => {
+                                uses_spec = true;
+                            }
+                            ir::ExprKind::Const(cid) if spec_consts.contains(&cid) => {
                                 uses_spec = true;
                             }
                             _ => {}
@@ -1326,6 +1362,9 @@ impl<'a> Lowerer<'a> {
                     ir::ExprKind::Ctor(t, c, _) if spec_ctors.contains(&(t, c)) => {
                         calls_spec = true;
                     }
+                    ir::ExprKind::Const(cid) if spec_consts.contains(&cid) => {
+                        calls_spec = true;
+                    }
                     _ => {}
                 });
                 if calls_spec {
@@ -1333,11 +1372,45 @@ impl<'a> Lowerer<'a> {
                     changed = true;
                 }
             }
+            let spec_ctor_defs: HashSet<TypeId> =
+                spec_ctors.iter().map(|&(tid, _)| tid).collect();
+            for (idx, c) in self.program.consts.iter().enumerate() {
+                let cid = ir::ConstId(idx as u32);
+                if spec_consts.contains(&cid) {
+                    continue;
+                }
+                let mut uses_spec = false;
+                if let Some(val) = &c.value {
+                    val.visit(&mut |e| match e.kind {
+                        ir::ExprKind::Call(callee, _) if reaches_spec.contains(&callee) => {
+                            uses_spec = true;
+                        }
+                        ir::ExprKind::Ctor(t, ct, _) if spec_ctors.contains(&(t, ct)) => {
+                            uses_spec = true;
+                        }
+                        ir::ExprKind::Const(other) if spec_consts.contains(&other) => {
+                            uses_spec = true;
+                        }
+                        _ => {}
+                    });
+                } else if !spec_ctor_defs.is_empty()
+                    && ty_contains_def(&self.program, c.ty, &spec_ctor_defs, &mut HashSet::new())
+                {
+                    uses_spec = true;
+                }
+                if uses_spec {
+                    spec_consts.insert(cid);
+                    changed = true;
+                }
+            }
             if !changed {
                 break;
             }
         }
-        for action in &self.program.actions {
+        for (idx, action) in self.program.actions.iter().enumerate() {
+            if self.synthetic_actions.contains(&ActionId(idx as u32)) {
+                continue;
+            }
             let mut violation: Option<(ir::Span, String)> = None;
             action.body.visit(
                 &mut |e| {
@@ -1360,6 +1433,16 @@ impl<'a> Lowerer<'a> {
                                 e.span,
                                 format!(
                                     "a closure or function value that calls a `spec fn` cannot be used in action `{}`",
+                                    action.name
+                                ),
+                            ));
+                        }
+                        ir::ExprKind::Const(cid) if spec_consts.contains(&cid) => {
+                            let cname = &self.program.consts[cid.index()].name;
+                            violation = Some((
+                                e.span,
+                                format!(
+                                    "`{cname}` uses a `spec fn` and cannot be used in action `{}`",
                                     action.name
                                 ),
                             ));
