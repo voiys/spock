@@ -171,6 +171,9 @@ impl ExploredGraph {
     ) -> Self {
         let state_count = state_depth.len();
         assert_eq!(succs.len(), state_count, "succs length must match state_depth length");
+        let mut deadlock_states = deadlock_states;
+        deadlock_states.sort_unstable();
+        deadlock_states.dedup();
         let total_edges: usize = succs.iter().map(Vec::len).sum();
         let mut succ_offsets = Vec::with_capacity(state_count + 1);
         let mut succ_targets = Vec::with_capacity(total_edges);
@@ -235,6 +238,23 @@ impl ExploredGraph {
     pub fn has_step_property_violation(&self, name: &str) -> bool {
         self.step_property_violations.contains_key(name)
             || self.constrained_step_property_violations.contains_key(name)
+    }
+
+    /// Boolean mask of length `state_count()` marking unintended deadlock states
+    /// (distinguishing them from valid `terminal` or constraint-pruned 0-successor states).
+    pub fn deadlock_mask(&self) -> Vec<bool> {
+        let mut mask = vec![false; self.state_count()];
+        for &d in &self.deadlock_states {
+            if (d as usize) < mask.len() {
+                mask[d as usize] = true;
+            }
+        }
+        mask
+    }
+
+    /// Whether state `id` is recorded as an unintended deadlock state.
+    pub fn is_deadlock_state(&self, id: usize) -> bool {
+        u32::try_from(id).is_ok_and(|u| self.deadlock_states.binary_search(&u).is_ok())
     }
 
     /// Number of distinct reachable states in the explored graph.

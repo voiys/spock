@@ -133,6 +133,9 @@ pub enum HmlFormula {
     Label(u32),
     /// State has no outgoing transitions (`[] false`).
     Deadlock,
+    /// State is an unintended deadlock (`ExploredGraph::deadlock_states`, distinct from
+    /// valid `terminal` or constraint-pruned sinks).
+    DeadlockState,
     Not(Box<HmlFormula>),
     And(Vec<HmlFormula>),
     /// `<> phi`: there exists a successor satisfying `phi`.
@@ -159,8 +162,10 @@ impl HmlFormula {
             HmlFormula::False => "false".to_owned(),
             HmlFormula::Label(id) => render_label(*id),
             HmlFormula::Deadlock => "[] false".to_owned(),
+            HmlFormula::DeadlockState => "deadlock".to_owned(),
             HmlFormula::Not(inner) => match inner.as_ref() {
                 HmlFormula::Deadlock => "<> true".to_owned(),
+                HmlFormula::DeadlockState => "!deadlock".to_owned(),
                 HmlFormula::Not(double) => double.show_with(render_label),
                 other => format!("!({})", other.show_with(render_label)),
             },
@@ -197,6 +202,7 @@ pub fn eval_hml(g: &ExploredGraph, labels: Option<&[u32]>, formula: &HmlFormula)
             None => vec![false; n],
         },
         HmlFormula::Deadlock => (0..n).map(|u| g.successors(u).is_empty()).collect(),
+        HmlFormula::DeadlockState => g.deadlock_mask(),
         HmlFormula::Not(inner) => eval_hml(g, labels, inner).into_iter().map(|b| !b).collect(),
         HmlFormula::And(items) => {
             let mut res = vec![true; n];
@@ -237,7 +243,7 @@ pub fn verify_hml_distinguisher(
 }
 
 /// Zero-copy view of the disjoint union `S_A ⊔ S_B` borrowing `ExploredGraph::successors`.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct DisjointUnionView<'a> {
     a: &'a ExploredGraph,
     b: &'a ExploredGraph,
@@ -245,6 +251,8 @@ struct DisjointUnionView<'a> {
     nb: usize,
     a_labels: Option<&'a [u32]>,
     b_labels: Option<&'a [u32]>,
+    a_deadlock: Vec<bool>,
+    b_deadlock: Vec<bool>,
 }
 
 impl std::fmt::Debug for DisjointUnionView<'_> {
@@ -264,7 +272,16 @@ impl<'a> DisjointUnionView<'a> {
         a_labels: Option<&'a [u32]>,
         b_labels: Option<&'a [u32]>,
     ) -> Self {
-        Self { a, b, na: a.state_count(), nb: b.state_count(), a_labels, b_labels }
+        Self {
+            a,
+            b,
+            na: a.state_count(),
+            nb: b.state_count(),
+            a_labels,
+            b_labels,
+            a_deadlock: a.deadlock_mask(),
+            b_deadlock: b.deadlock_mask(),
+        }
     }
 
     fn total(&self) -> usize {
@@ -281,6 +298,10 @@ impl<'a> DisjointUnionView<'a> {
 
     fn is_dead(&self, u: usize) -> bool {
         self.succ_count(u) == 0
+    }
+
+    fn is_deadlock(&self, u: usize) -> bool {
+        if u < self.na { self.a_deadlock[u] } else { self.b_deadlock[u - self.na] }
     }
 
     fn label(&self, u: usize) -> Option<u32> {
@@ -511,14 +532,15 @@ fn paige_tarjan_refine(view: &DisjointUnionView<'_>) -> PaigeTarjanOutput {
     let n = view.total();
     let rev = ReverseCsr::build(view);
 
-    // 1. Initial partition P_0 by `(observable_label, is_deadlock)`.
-    // Because P_0 separates live states from deadlocked states, P_0 is immediately stable
-    // with respect to the single initial compound block X_0 = U.
-    let mut init_map: FxHashMap<(Option<u32>, bool), u32> = FxHashMap::default();
+    // 1. Initial partition P_0 by `(observable_label, has_no_succ, is_deadlock)`.
+    // Separating 0-successor sinks (`is_dead`) preserves stability wrt `X_0 = U`, while
+    // `is_deadlock` prevents valid `terminal` / constraint-pruned sinks from merging with
+    // unintended deadlocks.
+    let mut init_map: FxHashMap<(Option<u32>, bool, bool), u32> = FxHashMap::default();
     let mut init_block_of = vec![0u32; n];
     let mut init_sizes: Vec<u32> = Vec::new();
     for (u, slot) in init_block_of.iter_mut().enumerate() {
-        let key = (view.label(u), view.is_dead(u));
+        let key = (view.label(u), view.is_dead(u), view.is_deadlock(u));
         let bid = *init_map.entry(key).or_insert_with(|| {
             let id = init_sizes.len() as u32;
             init_sizes.push(0);
@@ -930,6 +952,7 @@ fn verify_partition_is_bisimulation(
     struct BlockSig {
         label: Option<u32>,
         is_dead: bool,
+        is_deadlock: bool,
         succ_blocks: Vec<u32>,
     }
     let mut block_sig: Vec<Option<BlockSig>> = (0..num_blocks).map(|_| None).collect();
@@ -941,6 +964,7 @@ fn verify_partition_is_bisimulation(
         }
         let lbl = view.label(u);
         let is_dead = view.is_dead(u);
+        let is_deadlock = view.is_deadlock(u);
         succ_buf.clear();
         view.for_each_succ(u, |v| {
             succ_buf.push(block_of[v as usize]);
@@ -950,12 +974,14 @@ fn verify_partition_is_bisimulation(
         if let Some(existing) = &block_sig[bid] {
             if existing.label != lbl
                 || existing.is_dead != is_dead
+                || existing.is_deadlock != is_deadlock
                 || existing.succ_blocks.as_slice() != succ_buf.as_slice()
             {
                 return false;
             }
         } else {
-            block_sig[bid] = Some(BlockSig { label: lbl, is_dead, succ_blocks: succ_buf.clone() });
+            block_sig[bid] =
+                Some(BlockSig { label: lbl, is_dead, is_deadlock, succ_blocks: succ_buf.clone() });
         }
     }
     true
@@ -1244,6 +1270,20 @@ fn distinguish_against_set(
         remaining.retain(|&v| ctx.view.is_dead(v) == u_dead);
     }
 
+    let u_dl = ctx.view.is_deadlock(u);
+    if remaining.iter().any(|&v| ctx.view.is_deadlock(v) != u_dl) {
+        if *node_budget == 0 {
+            return None;
+        }
+        *node_budget -= 1;
+        conjuncts.push(if u_dl {
+            HmlFormula::DeadlockState
+        } else {
+            HmlFormula::Not(Box::new(HmlFormula::DeadlockState))
+        });
+        remaining.retain(|&v| ctx.view.is_deadlock(v) == u_dl);
+    }
+
     for v in remaining {
         let phi = distinguish_same_root_pair(u, v, ctx, depth_left, node_budget)?;
         if !conjuncts.contains(&phi) {
@@ -1332,6 +1372,8 @@ fn distinguish_same_root_pair(
 pub struct QuotientGraph {
     pub initial_count: usize,
     pub labels: Vec<u32>,
+    /// Whether each quotient state is an unintended deadlock (`ExploredGraph::deadlock_states`).
+    pub is_deadlock: Vec<bool>,
     pub head: Vec<u32>,
     pub succs: Vec<u32>,
     /// Global strong-bisimulation block ID per quotient state (empty for unquotiented graphs).
@@ -1361,6 +1403,7 @@ impl QuotientGraph {
         Some(Self {
             initial_count: g.initial_count,
             labels: labels[..n].to_vec(),
+            is_deadlock: g.deadlock_mask(),
             head,
             succs,
             global_block: Vec::new(),
@@ -1387,6 +1430,7 @@ impl QuotientGraph {
         Self {
             initial_count: g.initial_count,
             labels: labels[..n].to_vec(),
+            is_deadlock: g.deadlock_mask(),
             head,
             succs,
             global_block: Vec::new(),
@@ -1402,6 +1446,7 @@ impl QuotientGraph {
         num_global_blocks: usize,
     ) -> Self {
         let n = g.state_count();
+        let dl_mask = g.deadlock_mask();
         let mut global_to_q = vec![NONE; num_global_blocks];
         let mut reps: Vec<usize> = Vec::new();
         let mut global_block: Vec<u32> = Vec::new();
@@ -1427,6 +1472,7 @@ impl QuotientGraph {
 
         let qn = reps.len();
         let mut labels = Vec::with_capacity(qn);
+        let mut is_deadlock = Vec::with_capacity(qn);
         let mut head = Vec::with_capacity(qn + 1);
         let mut succs: Vec<u32> = Vec::new();
         let mut row: Vec<u32> = Vec::new();
@@ -1434,6 +1480,7 @@ impl QuotientGraph {
 
         for &rep in &reps {
             labels.push(raw_labels[rep]);
+            is_deadlock.push(dl_mask[rep]);
             row.clear();
             for &v in g.successors(rep) {
                 let qv = global_to_q[block_of[v as usize] as usize];
@@ -1446,7 +1493,7 @@ impl QuotientGraph {
             head.push(succs.len() as u32);
         }
 
-        Self { initial_count, labels, head, succs, global_block }
+        Self { initial_count, labels, is_deadlock, head, succs, global_block }
     }
 
     pub fn state_count(&self) -> usize {
@@ -1459,6 +1506,10 @@ impl QuotientGraph {
 
     pub fn is_dead(&self, q: usize) -> bool {
         self.head[q] == self.head[q + 1]
+    }
+
+    pub fn is_deadlock(&self, q: usize) -> bool {
+        self.is_deadlock[q]
     }
 }
 
@@ -1511,7 +1562,8 @@ pub enum SimOutcome {
 
 #[inline]
 fn locally_compatible(src: &QuotientGraph, dst: &QuotientGraph, a: usize, b: usize) -> bool {
-    src.labels[a] == dst.labels[b] && (!src.is_dead(a) || dst.is_dead(b))
+    src.labels[a] == dst.labels[b]
+        && (!src.is_dead(a) || (dst.is_dead(b) && src.is_deadlock[a] == dst.is_deadlock[b]))
 }
 
 /// Independently verifies a positive completed-simulation support certificate.
@@ -1523,6 +1575,9 @@ pub fn verify_positive_support_cert(
 ) -> bool {
     let na = src.state_count();
     let nb = dst.state_count();
+    if src.is_deadlock.len() != na || dst.is_deadlock.len() != nb {
+        return false;
+    }
     if cert.init_witness.len() != src.initial_count {
         return false;
     }
@@ -1586,6 +1641,9 @@ pub fn verify_negative_rank_cert(
 ) -> bool {
     let na = src.state_count();
     let nb = dst.state_count();
+    if src.is_deadlock.len() != na || dst.is_deadlock.len() != nb {
+        return false;
+    }
     let failing_a0 = cert.failing_init as usize;
     if failing_a0 >= src.initial_count {
         return false;

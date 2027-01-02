@@ -730,3 +730,71 @@ fn inductive_invariants_and_temporal_recheck_outcomes_are_sound() {
         Some(Witness::Property { formula: "State::p".into(), side: "b".into() })
     );
 }
+
+#[test]
+fn terminal_states_never_equate_to_unintended_deadlocks() {
+    // Regression for T22: a valid `terminal` sink (`deadlocks == 0`) and an unintended deadlock
+    // sink (`deadlocks == 1`) share identical transitions and labels, yet MUST report `Differs`
+    // (never `Bisimilar` or `Identical`), and swapped terminal vs deadlock positions with equal
+    // aggregate `deadlocks == 1` must also be rejected by isomorphism, bisimulation, and simulation.
+    let with_terminal = r#"
+        struct State { x: 0..=1 }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action next(self) -> State { require self.x == 0; State { x: 1 } }
+            fn done(self) -> Bool { self.x == 1 }
+        }
+        model m { init = State::init; next = State::next; terminal = State::done; }
+    "#;
+    let without_terminal = r#"
+        struct State { x: 0..=1 }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action next(self) -> State { require self.x == 0; State { x: 1 } }
+            fn done(self) -> Bool { self.x == 1 }
+        }
+        model m { init = State::init; next = State::next; }
+    "#;
+    let r = &diff_spock_strs(with_terminal, without_terminal, &DiffOptions::default())[0];
+    assert_eq!(r.verdict, Verdict::Differs, "notes: {:?}", r.notes);
+    assert!(r.witness.is_some(), "expected concrete witness distinguishing terminal vs deadlock");
+    assert_eq!(r.structural.properties.removed, vec!["terminal(State::done)"]);
+
+    // Equal aggregate deadlock count (`deadlocks == 1` on both sides) and identical unlabeled
+    // digraph topology (`0 -> 1`, `0 -> 2 -> 3`), but terminal vs deadlock swapped between the
+    // depth-2 and depth-3 sinks: no renaming isomorphism exists, so `spock diff` must report
+    // `Differs` (never `Identical` or `Bisimilar`).
+    let asym_a = r#"
+        struct State { x: 0..=3 }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action next(self) -> State {
+                any {
+                    { require self.x == 0; State { x: 1 } },
+                    { require self.x == 0; State { x: 2 } },
+                    { require self.x == 2; State { x: 3 } },
+                }
+            }
+            fn done(self) -> Bool { self.x == 1 }
+        }
+        model m { init = State::init; next = State::next; terminal = State::done; }
+    "#;
+    let asym_b = r#"
+        struct State { x: 0..=3 }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action next(self) -> State {
+                any {
+                    { require self.x == 0; State { x: 1 } },
+                    { require self.x == 0; State { x: 2 } },
+                    { require self.x == 2; State { x: 3 } },
+                }
+            }
+            fn done(self) -> Bool { self.x == 3 }
+        }
+        model m { init = State::init; next = State::next; terminal = State::done; }
+    "#;
+    let rs = &diff_spock_strs(asym_a, asym_b, &DiffOptions::default())[0];
+    assert_eq!(rs.verdict, Verdict::Differs, "asymmetric terminal/deadlock must differ: {:?}", rs.notes);
+    assert!(rs.witness.is_some());
+}

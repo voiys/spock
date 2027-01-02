@@ -468,6 +468,8 @@ pub fn find_structural_trace_witness(
     }
 
     // 2 & 3. Step-by-step exact reachability sets (bounded to max_steps = 256 for speed).
+    let dl_a = a.deadlock_mask();
+    let dl_b = b.deadlock_mask();
     let max_steps = a.depth.max(b.depth).min(256) as usize;
     let mut reach_a: Vec<u32> = (0..a.initial_count as u32).collect();
     let mut reach_b: Vec<u32> = (0..b.initial_count as u32).collect();
@@ -499,7 +501,29 @@ pub fn find_structural_trace_witness(
             }
         }
 
-        // Deadlock reachable at exact step `step` in one side and not the other.
+        // Unintended deadlock reachable at exact step `step` in one side and not the other.
+        let ul_a = reach_a.iter().copied().find(|&u| dl_a[u as usize]);
+        let ul_b = reach_b.iter().copied().find(|&u| dl_b[u as usize]);
+        if let (Some(u), None) = (ul_a, ul_b) {
+            let path = reconstruct_step_path(u, &parents_a);
+            if verify_path_in(a, &path) && dl_a[u as usize] {
+                return Some(Witness::Trace {
+                    side: "a".to_owned(),
+                    trace: format_trace(prog_a, a, &path),
+                });
+            }
+        }
+        if let (None, Some(v)) = (ul_a, ul_b) {
+            let path = reconstruct_step_path(v, &parents_b);
+            if verify_path_in(b, &path) && dl_b[v as usize] {
+                return Some(Witness::Trace {
+                    side: "b".to_owned(),
+                    trace: format_trace(prog_b, b, &path),
+                });
+            }
+        }
+
+        // 0-successor sink reachable at exact step `step` in one side and not the other.
         let dead_a = reach_a.iter().copied().find(|&u| a.successors(u as usize).is_empty());
         let dead_b = reach_b.iter().copied().find(|&u| b.successors(u as usize).is_empty());
         if let (Some(u), None) = (dead_a, dead_b) {

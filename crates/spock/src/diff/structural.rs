@@ -124,6 +124,9 @@ fn diff_properties(a: &Program, b: &Program) -> AddedRemovedDiff {
         for prop in &p.model.properties {
             set.insert(prop.name.clone());
         }
+        if let Some(id) = p.model.terminal {
+            set.insert(format!("terminal({})", p.fns[id.index()].name));
+        }
         set
     };
     let a_set = collect(a);

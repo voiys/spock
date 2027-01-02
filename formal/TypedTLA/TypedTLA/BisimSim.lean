@@ -42,13 +42,15 @@ namespace TypedTLA
 
 /-! ## 1. Labeled Transition Systems & Strong Bisimulation -/
 
-/-- A labeled transition system `(S, init, step, label)` over observable labels `L`. -/
+/-- A labeled transition system `(S, init, step, label, deadlock)` over observable labels `L`,
+    distinguishing unintended `deadlock` states from valid `terminal` or constraint-pruned sinks. -/
 structure LTS (S L : Type) where
   init : S → Prop
   step : S → S → Prop
   label : S → L
+  deadlock : S → Prop := fun s => ∀ s', ¬ step s s'
 
-/-- State `s` is deadlocked iff it has no outgoing transition. -/
+/-- State `s` is a 0-successor sink iff it has no outgoing transition. -/
 def LTS.dead {S L : Type} (M : LTS S L) (s : S) : Prop :=
   ∀ s', ¬ M.step s s'
 
@@ -56,9 +58,11 @@ def LTS.dead {S L : Type} (M : LTS S L) (s : S) : Prop :=
 def pre {S L : Type} (M : LTS S L) (T : S → Prop) (u : S) : Prop :=
   ∃ v, M.step u v ∧ T v
 
-/-- Strong observable bisimulation relation on `M`. -/
+/-- Strong observable bisimulation relation on `M` (preserving both labels and unintended
+    deadlock classification). -/
 structure IsBisimulation {S L : Type} (M : LTS S L) (R : S → S → Prop) : Prop where
   lbl : ∀ u v, R u v → M.label u = M.label v
+  dl : ∀ u v, R u v → (M.deadlock u ↔ M.deadlock v)
   fwd : ∀ u v u', R u v → M.step u u' → ∃ v', M.step v v' ∧ R u' v'
   bwd : ∀ u v v', R u v → M.step v v' → ∃ u', M.step u u' ∧ R u' v'
 
@@ -79,7 +83,8 @@ def Bisimilar {S L : Type} (M : LTS S L) (u v : S) : Prop :=
   ∃ R, IsBisimulation M R ∧ R u v
 
 theorem Bisimilar.refl {S L : Type} (M : LTS S L) (u : S) : Bisimilar M u u :=
-  ⟨Eq, ⟨fun _ _ h => congrArg M.label h, fun _ _ u' h hu' => h ▸ ⟨u', hu', rfl⟩,
+  ⟨Eq, ⟨fun _ _ h => congrArg M.label h, fun _ _ h => h ▸ Iff.rfl,
+    fun _ _ u' h hu' => h ▸ ⟨u', hu', rfl⟩,
     fun _ _ v' h hv' => h ▸ ⟨v', hv', rfl⟩⟩, rfl⟩
 
 /-! ## 2. Paige–Tarjan Partition Refinement Soundness & Completeness -/
@@ -100,25 +105,27 @@ def StableWrt {S L B : Type} (M : LTS S L) (P : S → B) (T : S → Prop) : Prop
 structure IsStablePartition {S L B : Type} (M : LTS S L) (P : S → B) : Prop where
   lbl : ∀ u v, P u = P v → M.label u = M.label v
   dead : ∀ u v, P u = P v → (M.dead u ↔ M.dead v)
+  dl : ∀ u v, P u = P v → (M.deadlock u ↔ M.deadlock v)
   step : ∀ u v, P u = P v → ∀ u', M.step u u' → ∃ v', M.step v v' ∧ P u' = P v'
 
-/-- Initial partition `P₀(s) = (label(s), dead(s))`. -/
-def initialPartition {S L : Type} (M : LTS S L) (s : S) : L × Prop :=
-  (M.label s, M.dead s)
+/-- Initial partition `P₀(s) = (label(s), dead(s), deadlock(s))`. -/
+def initialPartition {S L : Type} (M : LTS S L) (s : S) : L × Prop × Prop :=
+  (M.label s, M.dead s, M.deadlock s)
 
-/-- Any strong bisimulation respects the initial `(label, deadlock)` partition. -/
+/-- Any strong bisimulation respects the initial `(label, dead, deadlock)` partition. -/
 theorem bisim_respects_initial {S L : Type} {M : LTS S L} {R : S → S → Prop}
     (hR : IsBisimulation M R) :
     RespectsPartition R (initialPartition M) := by
   intro u v huv
-  exact Prod.ext (hR.lbl u v huv) (propext (hR.dead_iff huv))
+  exact Prod.ext (hR.lbl u v huv) (Prod.ext (propext (hR.dead_iff huv)) (propext (hR.dl u v huv)))
 
-/-- The initial `(label, deadlock)` partition is automatically stable wrt the entire universe
-`U`, justifying Paige–Tarjan's initial compound block `X₀ = {U}` with `count(u, U) = outdeg(u)`. -/
+/-- The initial `(label, dead, deadlock)` partition is automatically stable wrt the entire
+universe `U`, justifying Paige–Tarjan's initial compound block `X₀ = {U}` with
+`count(u, U) = outdeg(u)`. -/
 theorem initial_stable_wrt_univ {S L : Type} (M : LTS S L) :
     StableWrt M (initialPartition M) (fun _ => True) := by
   intro u v hp
-  have hdead : M.dead u ↔ M.dead v := iff_of_eq (congrArg Prod.snd hp)
+  have hdead : M.dead u ↔ M.dead v := iff_of_eq (congrArg (fun x => x.2.1) hp)
   constructor
   · rintro ⟨u', huu', _⟩
     have hndv : ¬ M.dead v := fun hdv => hdead.mpr hdv u' huu'
@@ -266,6 +273,7 @@ theorem stable_partition_is_bisimulation {S L B : Type} {M : LTS S L} {P : S →
     (hStab : IsStablePartition M P) :
     IsBisimulation M (fun u v => P u = P v) where
   lbl := hStab.lbl
+  dl := hStab.dl
   fwd := fun u v u' hp hu' => hStab.step u v hp u' hu'
   bwd := fun u v v' hp hv' => by
     rcases hStab.step v u hp.symm v' hv' with ⟨u', hu', hpu'⟩
@@ -293,6 +301,7 @@ inductive HmlFormula (L : Type) where
   | ff
   | lbl (l : L)
   | deadlock
+  | deadlockState
   | neg (φ : HmlFormula L)
   | and (φ ψ : HmlFormula L)
   | diamond (φ : HmlFormula L)
@@ -309,6 +318,7 @@ def evalHml {S L : Type} (M : LTS S L) : HmlFormula L → S → Prop
   | .ff, _ => False
   | .lbl l, s => M.label s = l
   | .deadlock, s => M.dead s
+  | .deadlockState, s => M.deadlock s
   | .neg φ, s => ¬ evalHml M φ s
   | .and φ ψ, s => evalHml M φ s ∧ evalHml M ψ s
   | .diamond φ, s => ∃ s', M.step s s' ∧ evalHml M φ s'
@@ -348,6 +358,9 @@ theorem bisim_preserves_hml {S L : Type} {M : LTS S L} {R : S → S → Prop}
   | deadlock =>
     intro u v huv
     exact hR.dead_iff huv
+  | deadlockState =>
+    intro u v huv
+    exact hR.dl u v huv
   | neg φ ih =>
     intro u v huv
     exact not_congr (ih huv)
@@ -386,6 +399,8 @@ inductive SplitSep {S L : Type} (M : LTS S L) : S → S → Type where
   | diffLabel {u v : S} (h : M.label u ≠ M.label v) : SplitSep M u v
   | deadVsLive {u v : S} (hdu : M.dead u) (hlv : ¬ M.dead v) : SplitSep M u v
   | liveVsDead {u v : S} (hlu : ¬ M.dead u) (hdv : M.dead v) : SplitSep M u v
+  | dlVsNonDl {u v : S} (hdu : M.deadlock u) (hnv : ¬ M.deadlock v) : SplitSep M u v
+  | nonDlVsDl {u v : S} (hnu : ¬ M.deadlock u) (hdv : M.deadlock v) : SplitSep M u v
   | splitPos {u v : S} (u' : S) (hu' : M.step u u')
       (reps : List S)
       (hcover : ∀ v', M.step v v' → ∃ w ∈ reps, Bisimilar M v' w)
@@ -398,6 +413,8 @@ def SplitSep.toFormula {S L : Type} {M : LTS S L} : {u v : S} → SplitSep M u v
   | u, _, .diffLabel _ => .lbl (M.label u)
   | _, _, .deadVsLive _ _ => .deadlock
   | _, _, .liveVsDead _ _ => .neg .deadlock
+  | _, _, .dlVsNonDl _ _ => .deadlockState
+  | _, _, .nonDlVsDl _ _ => .neg .deadlockState
   | _, _, .splitPos _ _ reps _ sub =>
       .diamond (.andList (reps.attach.map fun ⟨w, hw⟩ => (sub w hw).toFormula))
   | _, _, .splitNeg rev => .neg rev.toFormula
@@ -416,6 +433,10 @@ theorem split_dag_hml_sound {S L : Type} {M : LTS S L} :
     exact ⟨hdu, hlv⟩
   | liveVsDead hlu hdv =>
     exact ⟨hlu, fun h => h hdv⟩
+  | dlVsNonDl hdu hnv =>
+    exact ⟨hdu, hnv⟩
+  | nonDlVsDl hnu hdv =>
+    exact ⟨hnu, fun h => h hdv⟩
   | splitPos u' hu' reps hcover sub ih =>
     constructor
     · refine ⟨u', hu', (evalHml_andList_iff M _ u').mpr ?_⟩
@@ -440,9 +461,9 @@ theorem split_dag_hml_sound {S L : Type} {M : LTS S L} :
 /-! ## 4. Shared Strong-Bisimulation Quotient Invariance for Completed Simulation -/
 
 /-- Local compatibility of pair `(a, b)`: equal observable labels and completion/deadlock
-preservation (`dead_A(a) → dead_B(b)`). -/
+preservation (`dead_A(a) → dead_B(b) ∧ (deadlock_A(a) ↔ deadlock_B(b))`). -/
 def LocallyCompat {S₁ S₂ L : Type} (A : LTS S₁ L) (B : LTS S₂ L) (a : S₁) (b : S₂) : Prop :=
-  A.label a = B.label b ∧ (A.dead a → B.dead b)
+  A.label a = B.label b ∧ (A.dead a → B.dead b ∧ (A.deadlock a ↔ B.deadlock b))
 
 /-- A legal match `b'` in `B` for transition `a → a'` from `b`, permitting same-label
 stuttering (`b' = b`) when `allowStutter = true`. -/
@@ -468,7 +489,7 @@ theorem completedSim_strict_dead_iff {S₁ S₂ L : Type} {A : LTS S₁ L} {B : 
     {R : S₁ → S₂ → Prop} (hR : IsCompletedSim A B false R) {a : S₁} {b : S₂} (hab : R a b) :
     A.dead a ↔ B.dead b := by
   constructor
-  · exact (hR.compat a b hab).2
+  · intro hda; exact ((hR.compat a b hab).2 hda).1
   · intro hdb a' haa'
     rcases hR.sim a b a' hab haa' with ⟨b', hmatch, _⟩
     rcases hmatch with hstep | ⟨hfalse, _, _⟩
@@ -482,11 +503,17 @@ noncomputable def QuotientLTS {S Q L : Type} (M : LTS S L) (q : S → Q)
   init qa := ∃ a, M.init a ∧ q a = qa
   step qa qa' := ∃ a a', q a = qa ∧ q a' = qa' ∧ M.step a a'
   label qa := M.label (Classical.choose (hsurj qa))
+  deadlock qa := M.deadlock (Classical.choose (hsurj qa))
 
 theorem quotient_label_eq {S Q L : Type} {M : LTS S L} {q : S → Q}
     (hsurj : ∀ x : Q, ∃ s : S, q s = x) (hStab : IsStablePartition M q) (s : S) :
     (QuotientLTS M q hsurj).label (q s) = M.label s :=
   hStab.lbl _ s (Classical.choose_spec (hsurj (q s)))
+
+theorem quotient_deadlock_iff {S Q L : Type} {M : LTS S L} {q : S → Q}
+    (hsurj : ∀ x : Q, ∃ s : S, q s = x) (hStab : IsStablePartition M q) (s : S) :
+    (QuotientLTS M q hsurj).deadlock (q s) ↔ M.deadlock s :=
+  hStab.dl _ s (Classical.choose_spec (hsurj (q s)))
 
 theorem quotient_step_lift {S Q L : Type} {M : LTS S L} {q : S → Q}
     (hsurj : ∀ x : Q, ∃ s : S, q s = x) (hStab : IsStablePartition M q)
@@ -534,8 +561,10 @@ theorem completedSim_quotient_iff {S₁ S₂ Q₁ Q₂ L : Type}
       · rw [quotient_label_eq hsurjA hStabA a, quotient_label_eq hsurjB hStabB b]
         exact hc.1
       · intro hda
-        rw [quotient_dead_iff hsurjB hStabB b]
-        exact hc.2 ((quotient_dead_iff hsurjA hStabA a).mp hda)
+        have hda' := hc.2 ((quotient_dead_iff hsurjA hStabA a).mp hda)
+        exact ⟨(quotient_dead_iff hsurjB hStabB b).mpr hda'.1,
+          (quotient_deadlock_iff hsurjA hStabA a).trans
+            (hda'.2.trans (quotient_deadlock_iff hsurjB hStabB b).symm)⟩
     · rintro qa qb qa' ⟨a, b, rfl, rfl, hab⟩ hstep
       rcases quotient_step_lift hsurjA hStabA hstep with ⟨a', haa', rfl⟩
       rcases hR.sim a b a' hab haa' with ⟨b', hmatch, ha'b'⟩
@@ -557,8 +586,10 @@ theorem completedSim_quotient_iff {S₁ S₂ Q₁ Q₂ L : Type}
       · rw [← quotient_label_eq hsurjA hStabA a, ← quotient_label_eq hsurjB hStabB b]
         exact hc.1
       · intro hda
-        rw [← quotient_dead_iff hsurjB hStabB b]
-        exact hc.2 ((quotient_dead_iff hsurjA hStabA a).mpr hda)
+        have hda' := hc.2 ((quotient_dead_iff hsurjA hStabA a).mpr hda)
+        exact ⟨(quotient_dead_iff hsurjB hStabB b).mp hda'.1,
+          (quotient_deadlock_iff hsurjA hStabA a).symm.trans
+            (hda'.2.trans (quotient_deadlock_iff hsurjB hStabB b))⟩
     · intro a b a' hab haa'
       have hqstep : QA.step (qA a) (qA a') := ⟨a, a', rfl, rfl, haa'⟩
       rcases hRQ.sim (qA a) (qB b) (qA a') hab hqstep with ⟨qb', hmatch, hrel'⟩
@@ -696,7 +727,7 @@ theorem omitting_deadlock_breaks_completedSim :
   · rintro ⟨R, hR⟩
     rcases hR.init_cov () trivial with ⟨b₀, _, hab⟩
     have hdeadA : ∀ s' : Unit, ¬ False := fun _ h => h
-    have hdeadB := (hR.compat () b₀ hab).2 hdeadA
+    have hdeadB := ((hR.compat () b₀ hab).2 hdeadA).1
     exact hdeadB () trivial
 
 /-- Weakened negative rank verifier that relaxes strict descent `<` to non-strict `≤`. -/
@@ -725,7 +756,7 @@ theorem non_monotone_rank_breaks_rankCert :
     refine ⟨cert, ⟨trivial, fun _ _ _ => trivial, fun _ _ _ => trivial,
       fun _ _ _ _ _ _ => ⟨trivial, Nat.le_refl 0⟩⟩⟩
   · refine ⟨fun _ _ => True, ⟨fun _ _ => ⟨(), trivial, trivial⟩,
-      fun _ _ _ => ⟨rfl, fun h => h⟩,
+      fun _ _ _ => ⟨rfl, fun h => ⟨h, Iff.rfl⟩⟩,
       fun _ _ _ _ _ => ⟨(), Or.inl trivial, trivial⟩⟩⟩
 
 /-- **Counterexample 3 (`live_initial_hml_bug_counterexample`):**
@@ -742,5 +773,50 @@ theorem live_initial_hml_bug_counterexample :
     (evalHml M (initLiveFormula 0) false ∧ ¬ evalHml M (initLiveFormula 0) true) := by
   dsimp only [evalHml, initLiveFormula, LTS.dead]
   refine ⟨⟨rfl, rfl⟩, ⟨⟨rfl, fun h => h false ⟨rfl, rfl⟩⟩, fun h => h.2 (fun _ hst => Bool.noConfusion hst.1)⟩⟩
+
+/-- **Counterexample 4 (`terminal_vs_deadlock_not_bisim_or_sim`, T22):**
+Two 2-state LTSes `A` (valid `terminal` at `true`: `deadlock = False`) and `B` (unintended
+deadlock at `true`: `deadlock = (· = true)`) sharing identical states, transitions
+`false → true`, and observable labels `0, 1`:
+- Neither simulates the other (`¬ CompletedSim A B false ∧ ¬ CompletedSim B A false`), and
+- The HML formula `<> (deadlock)` holds at `B`'s initial state `false` and fails at `A`'s
+  initial state `false`. -/
+theorem terminal_vs_deadlock_not_bisim_or_sim :
+    let A : LTS Bool Nat :=
+      { init := (· = false),
+        step := fun s s' => s = false ∧ s' = true,
+        label := fun s => if s then 1 else 0,
+        deadlock := fun _ => False }
+    let B : LTS Bool Nat :=
+      { init := (· = false),
+        step := fun s s' => s = false ∧ s' = true,
+        label := fun s => if s then 1 else 0,
+        deadlock := (· = true) }
+    (¬ CompletedSim A B false) ∧
+    (¬ CompletedSim B A false) ∧
+    (¬ evalHml A (.diamond .deadlockState) false ∧ evalHml B (.diamond .deadlockState) false) := by
+  dsimp only
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · rintro ⟨R, hR⟩
+    rcases hR.init_cov false rfl with ⟨b₀, hb₀, hab₀⟩
+    subst hb₀
+    rcases hR.sim false false true hab₀ ⟨rfl, rfl⟩ with ⟨b', hmatch, hab'⟩
+    rcases hmatch with ⟨_, rfl⟩ | ⟨hfalse, _, _⟩
+    · have hdeadA : ∀ s' : Bool, ¬ (true = false ∧ s' = true) := fun _ h => Bool.noConfusion h.1
+      have hdl := ((hR.compat true true hab').2 hdeadA).2
+      exact hdl.mpr rfl
+    · exact Bool.noConfusion hfalse
+  · rintro ⟨R, hR⟩
+    rcases hR.init_cov false rfl with ⟨a₀, ha₀, hba₀⟩
+    subst ha₀
+    rcases hR.sim false false true hba₀ ⟨rfl, rfl⟩ with ⟨a', hmatch, hba'⟩
+    rcases hmatch with ⟨_, rfl⟩ | ⟨hfalse, _, _⟩
+    · have hdeadB : ∀ s' : Bool, ¬ (true = false ∧ s' = true) := fun _ h => Bool.noConfusion h.1
+      have hdl := ((hR.compat true true hba').2 hdeadB).2
+      exact hdl.mp rfl
+    · exact Bool.noConfusion hfalse
+  · rintro ⟨s', ⟨_, rfl⟩, hdl⟩
+    exact hdl
+  · exact ⟨true, ⟨rfl, rfl⟩, rfl⟩
 
 end TypedTLA

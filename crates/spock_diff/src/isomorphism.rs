@@ -133,25 +133,39 @@ trait DigraphView {
     fn successors(&self, u: usize) -> &[u32];
 }
 
-impl DigraphView for ExploredGraph {
+/// Isomorphism view over an [`ExploredGraph`] that encodes unintended deadlock classification
+/// in vertex labels (`1` for unintended deadlock states, `0` otherwise), so valid `terminal`
+/// or constraint-pruned sinks can never be equated with unintended deadlocks.
+struct GraphIsoView<'a> {
+    graph: &'a ExploredGraph,
+    is_deadlock: Vec<bool>,
+}
+
+impl<'a> GraphIsoView<'a> {
+    fn new(graph: &'a ExploredGraph) -> Self {
+        Self { graph, is_deadlock: graph.deadlock_mask() }
+    }
+}
+
+impl DigraphView for GraphIsoView<'_> {
     fn len(&self) -> usize {
-        self.state_count()
+        self.graph.state_count()
     }
 
     fn edge_count(&self) -> usize {
-        ExploredGraph::edge_count(self)
+        self.graph.edge_count()
     }
 
     fn is_init(&self, u: usize) -> bool {
-        u < self.initial_count
+        u < self.graph.initial_count
     }
 
-    fn label(&self, _u: usize) -> u32 {
-        0
+    fn label(&self, u: usize) -> u32 {
+        u32::from(self.is_deadlock[u])
     }
 
     fn successors(&self, u: usize) -> &[u32] {
-        ExploredGraph::successors(self, u)
+        self.graph.successors(u)
     }
 }
 
@@ -223,13 +237,16 @@ fn verify_view_bijection<G: DigraphView>(a: &G, b: &G, phi: &[u32]) -> bool {
     true
 }
 
-/// Independently verifies that `phi` is a bijection `S_A -> S_B` preserving initial states and
-/// exact outgoing transitions (including self-loops) in linear `O(V + E)` time.
+/// Independently verifies that `phi` is a bijection `S_A -> S_B` preserving initial states,
+/// unintended deadlock classification, and exact outgoing transitions (including self-loops)
+/// in linear `O(V + E)` time.
 pub fn verify_bijection(a: &ExploredGraph, b: &ExploredGraph, phi: &[u32]) -> bool {
-    if a.initial_count != b.initial_count {
+    if a.initial_count != b.initial_count || a.deadlocks != b.deadlocks {
         return false;
     }
-    verify_view_bijection(a, b, phi)
+    let va = GraphIsoView::new(a);
+    let vb = GraphIsoView::new(b);
+    verify_view_bijection(&va, &vb, phi)
 }
 
 /// Independently verifies that `phi` is a bijection `V_A -> V_B` preserving vertex labels,
@@ -311,7 +328,9 @@ pub fn check_isomorphism_with_budget(
         return IsoResult::Isomorphic { exact_states: true };
     }
 
-    match solve_view_iso(a, b, budget) {
+    let va = GraphIsoView::new(a);
+    let vb = GraphIsoView::new(b);
+    match solve_view_iso(&va, &vb, budget) {
         LabeledIsoResult::Isomorphic(phi) => {
             if verify_bijection(a, b, &phi) {
                 IsoResult::Isomorphic { exact_states: false }
