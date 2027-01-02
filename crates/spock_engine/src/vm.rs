@@ -533,14 +533,24 @@ impl<'c, 's> Vm<'c, 's> {
         self.epochs[it as usize] += 1;
         let iter = match (lo.as_small(), hi.as_small()) {
             (Some(l), Some(h)) => {
-                let n = if inclusive {
-                    if h < l { 0 } else { (h - l + 1) as usize }
+                let count = if inclusive {
+                    if h < l {
+                        Some(0)
+                    } else {
+                        usize::try_from((h as i128 - l as i128) + 1).ok()
+                    }
                 } else if h <= l {
-                    0
+                    Some(0)
                 } else {
-                    (h - l) as usize
+                    usize::try_from(h as i128 - l as i128).ok()
                 };
-                Iter::range(l, n)
+                if let Some(n) = count {
+                    Iter::range(l, n)
+                } else {
+                    let set =
+                        if inclusive { heap.range(lo, hi)? } else { heap.range_excl(lo, hi)? };
+                    Iter::from_collection(heap.store, set)
+                }
             }
             _ => {
                 let set = if inclusive { heap.range(lo, hi)? } else { heap.range_excl(lo, hi)? };

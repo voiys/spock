@@ -544,7 +544,7 @@ fn error_order_and_limits_preserved_for_narrowed_subsets_and_maps() {
 
 #[test]
 fn nested_subset_guard_hoist_preserves_range_domain_build_limit_errors() {
-    // Regression for T82: hoisting an outer subset guard (`s.len() == 3`) across an inner
+    // Hoisting an outer subset guard (`s.len() == 3`) across an inner
     // `Step::OneOf` over a range (`lo..=hi` or `lo..hi`) is only sound when `IterRange` cannot
     // fail (either both bounds are statically known `Word::small`, or the constant range fits
     // within `MAX_ELEMENTS`). Non-small bounds delegate to `heap.range` and error past 2^24.
@@ -593,7 +593,7 @@ fn nested_subset_guard_hoist_preserves_range_domain_build_limit_errors() {
     };
 
     // 2^55 = 36028797018963968 is outside `Word::small` (signed 55-bit: [-2^55, 2^55 - 1]).
-    // 1. Non-small constant `lo` with dynamic `hi` exceeding MAX_ELEMENTS (exact T82 repro).
+    // 1. Non-small constant `lo` with dynamic `hi` exceeding MAX_ELEMENTS.
     check_case(
         "36028797018963968 + 16777216",
         "36028797018963968..=self.hi",

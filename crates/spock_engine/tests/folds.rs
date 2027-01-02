@@ -186,7 +186,7 @@ fn a_fold_over_max_depth_reports_the_recursion_error() {
 
 #[test]
 fn seq_from_loop_preserves_negative_base_and_max_depth() {
-    // Regression for T77: `n == 0` base with `n < 0` must never fabricate `[]`, must preserve
+    // `n == 0` base with `n < 0` must never fabricate `[]`, must preserve
     // the exact `i64::MIN + MAX_DEPTH` overflow-vs-depth boundary, and both `n == 0` and
     // `n <= 0` must enforce `MAX_DEPTH` at `n >= 100_000`.
     let check_case = |src: &str, expect: &str| {
@@ -276,7 +276,7 @@ fn seq_from_loop_preserves_negative_base_and_max_depth() {
 
 #[test]
 fn tail_rec_loop_enforces_max_depth_and_argument_error_order() {
-    // Regression for T78: `try_tail_rec_loop` must match un-lowered `CallFn` recursion on
+    // `try_tail_rec_loop` must match un-lowered `CallFn` recursion on
     // `MAX_DEPTH` (99,999 nested calls succeed, 100,000th fails), terminate non-terminating
     // tail loops promptly with the depth error, evaluate call arguments before failing on
     // depth, and preserve ambient caller frame depth when invoked inside another recursion.
@@ -384,4 +384,41 @@ fn tail_rec_loop_enforces_max_depth_and_argument_error_order() {
         model m { init = State::init; next = State::next; invariants = [State::ok]; deadlock = false; }
     "#;
     check_case(nested_callee_spec, "a recursion deeper than 100000 calls");
+
+    // Closed comprehension calling a recursive function inside a recursive body must NOT be
+    // constant-folded in a fresh depth-0 VM and mask the caller's ambient recursion depth.
+    let closed_comp_spec = r#"
+        struct State { n: Int }
+        fn g(k: Int) -> Int { if k == 0 { 0 } else { 1 + g(k - 1) } }
+        fn f(n: Int) -> Int { if n == 0 { { g(0) for i in {0} }.len() } else { 0 + f(n - 1) } }
+        impl State {
+            action init() -> State { State { n: 99999 } }
+            action next(self) -> State { self }
+            fn ok(self) -> Bool { f(self.n) == 1 }
+        }
+        model m { init = State::init; next = State::next; invariants = [State::ok]; deadlock = false; }
+    "#;
+    check_case(closed_comp_spec, "a recursion deeper than 100000 calls");
+
+    // Compiler-synthesized Seq HOF helpers (`map`/`fold`) stay loop-lowered even inside helper
+    // functions and beyond `MAX_DEPTH` elements, while user recursion inside their closures still
+    // enforces `MAX_DEPTH`.
+    let seq_hof_spec = r#"
+        struct State { n: Int }
+        fn build_big(n: Int) -> Seq<Int> { if n == 0 { [] } else { build_big(n - 1).push(n) } }
+        fn sum_doubled(xs: Seq<Int>) -> Int {
+            xs.map(fn(x: Int) { x + 1 }).fold(0, fn(acc: Int, x: Int) { acc + x })
+        }
+        impl State {
+            action init() -> State { State { n: 60000 } }
+            action next(self) -> State { self }
+            fn ok(self) -> Bool {
+                let half = build_big(self.n);
+                let big = half ++ half;
+                big.len() == 120000 && sum_doubled(big) > 0
+            }
+        }
+        model m { init = State::init; next = State::next; invariants = [State::ok]; deadlock = false; }
+    "#;
+    check_case(seq_hof_spec, "ok");
 }

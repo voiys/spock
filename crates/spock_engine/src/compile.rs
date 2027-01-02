@@ -83,6 +83,16 @@ enum MapProbe {
 }
 
 /// Countdown state enforcing `MAX_DEPTH` across inline `try_tail_rec_loop` back-edges.
+/// Compiler-synthesized sequence HOF helpers are bounded loops over `0..xs.len()`, not user
+/// recursion; they should remain loop-lowered without the user `MAX_DEPTH` cap.
+fn is_seq_hof_helper(name: &str) -> bool {
+    name.starts_with("__seq_map_")
+        || name.starts_with("__seq_filter_")
+        || name.starts_with("__seq_fold_")
+        || name.starts_with("__seq_flat_map_")
+        || name.starts_with("__seq_find_")
+}
+
 #[derive(Clone, Copy)]
 struct TailDepth {
     rem: Reg,
@@ -1459,10 +1469,48 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         Ok(())
     }
 
+    /// Whether `e` (or any constant it references) can invoke a recursive function.
+    fn expr_reaches_recursive(&self, e: &Expr) -> bool {
+        let mut found = false;
+        let mut seen_consts = std::collections::HashSet::new();
+        fn walk(
+            c: &Compiler<'_, '_, '_>,
+            e: &Expr,
+            seen_consts: &mut std::collections::HashSet<spock_ir::ConstId>,
+            found: &mut bool,
+        ) {
+            if *found {
+                return;
+            }
+            e.visit(&mut |sub| {
+                if *found {
+                    return;
+                }
+                match &sub.kind {
+                    ExprKind::Call(fid, _) => {
+                        if c.reaches_recursive(*fid) {
+                            *found = true;
+                        }
+                    }
+                    ExprKind::Const(cid) => {
+                        if seen_consts.insert(*cid)
+                            && let Some(val) = &c.p.consts[cid.index()].value
+                        {
+                            walk(c, val, seen_consts, found);
+                        }
+                    }
+                    _ => {}
+                }
+            });
+        }
+        walk(self, e, &mut seen_consts, &mut found);
+        found
+    }
+
     /// Evaluates a closed, side-effect-free expression once at compile time on a bounded VM.
     /// Returns `None` if evaluation fails or exceeds the step budget (preserving runtime error semantics).
     fn eval_const_expr(&mut self, e: &Expr, locals_len: usize) -> Option<Word> {
-        if self.in_const || self.arms.is_some() {
+        if self.in_const || self.arms.is_some() || (self.in_fn && self.expr_reaches_recursive(e)) {
             return None;
         }
         let main = std::mem::take(&mut self.code);
@@ -6930,10 +6978,15 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 _ => !has_call(e, f),
             }
         }
+        let func = &self.p.fns[f.index()];
+        // Compiler-synthesized sequence HOF helpers (`__seq_map_*`, etc.) are bounded loops
+        // over `0..xs.len()`, not user recursion: keep them loop-lowered inside functions and
+        // unthrottled by `MAX_DEPTH` while user closures they invoke still go through `CallFn`.
+        let is_hof = is_seq_hof_helper(&func.name);
         // Inside a compiled function body, ambient call depth can already be nonzero:
-        // lowering tail recursion into a loop here would mask the caller's frames
+        // lowering user tail recursion into a loop here would mask the caller's frames
         // from the runtime `MAX_DEPTH` check.
-        if self.in_fn {
+        if self.in_fn && !is_hof {
             return Ok(None);
         }
         // A tail loop may read the current state directly, including on its
@@ -6942,7 +6995,6 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         if args[usize::from(current)..].iter().any(|a| self.state_of(a, scope).is_some()) {
             return Ok(None);
         }
-        let func = &self.p.fns[f.index()];
         if !has_call(&func.body, f) || !only_tail_calls(&func.body, f, args.len()) {
             return Ok(None);
         }
@@ -6953,7 +7005,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     if current {
                         body_ok &= matches!(actual[0].kind, ExprKind::Local(LocalId(0)));
                     }
-                } else if self.reaches_recursive(*callee) {
+                } else if !is_hof && self.reaches_recursive(*callee) {
                     // Keep the original frames around nested recursion so its
                     // call-depth limit and demanded errors are unchanged.
                     body_ok = false;
@@ -6999,17 +7051,14 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         let dst = self.reg();
         let top = self.label();
         let done = self.label();
-        // Enforce `MAX_DEPTH` on every tail back-edge: entering `f` at depth 0 consumes
+        // Enforce `MAX_DEPTH` on every user tail back-edge: entering `f` at depth 0 consumes
         // frame 1, so `MAX_DEPTH - 1` nested tail calls succeed and call `MAX_DEPTH` fails.
-        let init_rem = self.konst(Word::int((crate::vm::MAX_DEPTH - 1) as i32));
-        let rem = self.reg();
-        self.emit(Inst::Move { dst: rem, src: init_rem });
-        let depth = TailDepth {
-            rem,
+        let depth = (!is_hof).then(|| TailDepth {
+            rem: self.fresh(Word::int((crate::vm::MAX_DEPTH - 1) as i32)),
             zero: self.konst(Word::int(0)),
             one: self.konst(Word::int(1)),
             fail: self.label(),
-        };
+        });
         self.place(top);
         self.inlined += 1;
         let res = self.emit_tail_body(
@@ -7025,8 +7074,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         );
         self.inlined -= 1;
         res?;
-        self.place(depth.fail);
-        self.fail(&format!("a recursion deeper than {} calls", crate::vm::MAX_DEPTH));
+        if let Some(depth) = depth {
+            self.place(depth.fail);
+            self.fail(&format!("a recursion deeper than {} calls", crate::vm::MAX_DEPTH));
+        }
         self.place(done);
         Ok(Some(dst))
     }
@@ -7077,7 +7128,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         f: FnId,
         param_regs: &[Option<Reg>],
         seq_acc: Option<(usize, u32)>,
-        depth: TailDepth,
+        depth: Option<TailDepth>,
         top: Label,
         done: Label,
         dst: Reg,
@@ -7111,14 +7162,16 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     overwritten.insert(dst);
                 }
                 // Check `MAX_DEPTH` after evaluating all call arguments, matching `CallFn`.
-                let at_limit = self.op2(Op2::Eq, depth.rem, depth.zero);
-                self.emit(Inst::Test { cond: at_limit, when: true, to: depth.fail });
-                self.emit(Inst::Op2 {
-                    op: Op2::Sub,
-                    dst: depth.rem,
-                    a: depth.rem,
-                    b: depth.one,
-                });
+                if let Some(depth) = depth {
+                    let at_limit = self.op2(Op2::Eq, depth.rem, depth.zero);
+                    self.emit(Inst::Test { cond: at_limit, when: true, to: depth.fail });
+                    self.emit(Inst::Op2 {
+                        op: Op2::Sub,
+                        dst: depth.rem,
+                        a: depth.rem,
+                        b: depth.one,
+                    });
+                }
                 for (dst, src) in moves {
                     self.emit(Inst::Move { dst, src });
                 }
