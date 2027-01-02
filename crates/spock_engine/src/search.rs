@@ -2624,9 +2624,13 @@ impl Search<'_, '_> {
             };
             let steps = std::mem::take(&mut self.steps);
             debug_assert_eq!(steps.rows.len(), ids.len());
-            live::Graph::from_rows(&steps.rows, &steps.targets, of).ok_or_else(|| {
-                Error::new("a temporal graph step is outside the reachable states")
-            })?
+            live::Graph::from_rows_with_self_loops(
+                &steps.rows,
+                &steps.targets,
+                of,
+                self.shared.compiled.view.is_some(),
+            )
+            .ok_or_else(|| Error::new("a temporal graph step is outside the reachable states"))?
         };
         Ok(graph)
     }
@@ -3891,9 +3895,13 @@ impl<'s> Look<'_, '_, '_, 's> {
                     {
                         found.kept.push((id, pos, succ.to_vec()));
                     }
-                    // The graph supplies an implicit stutter at every state.
-                    // Don't buffer explicit copies of that same edge.
-                    if shared.record && id != level.frontier[p] {
+                    // The graph supplies an implicit stutter at every state, so don't buffer
+                    // concrete stutters (`succ == cur`). Under a view, a concrete changing step
+                    // (`succ != cur`) can land back in the same view class (`id == frontier[p]`);
+                    // keep it as an explicit non-stuttering self-edge for fairness checking.
+                    if shared.record
+                        && (id != level.frontier[p] || (compiled.view.is_some() && succ != cur))
+                    {
                         found.steps.push(id);
                     }
                 }

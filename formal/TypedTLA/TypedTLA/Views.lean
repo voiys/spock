@@ -389,4 +389,67 @@ theorem view_noncongruent_breaks_liveness_counterexample :
       simp only [Satisfies, Behavior.drop, Nat.add_zero, τ] at hk
       omega
 
+/-! ### View-Quotient Fairness Soundness (T12 & T13) -/
+
+/-- Exact view-quotient `taken` predicate for a fair action `A` (`properties.rs`):
+    starting from the stored representative `r` of source class `v`, `A` is taken on
+    view-quotient edge `(r, r')` iff some concrete non-stuttering `A`-successor `t` of `r`
+    lands in the target view class `view r'`. -/
+def viewTaken {S V : Type} (A : S → S → Prop) (view : S → V) (r r' : S) : Prop :=
+  ∃ t, A r t ∧ t ≠ r ∧ view t = view r'
+
+/-- **Concrete-Target Matching Misses View-Quotient Fairness (`view_exact_target_misses_fair_step`):**
+    Mechanizes T13 (`tests/view.rs::view_liveness_matches_fair_action_target_modulo_view`):
+    - State `(x : Bool, b : Bool)`, `view (x, b) = x`, action `back (true, _) = (false, true)`.
+    - Representative of `x = false` is `r₀ = (false, false)`, and of `x = true` is `r₁ = (true, true)`.
+    - Concrete equality `back r₁ r₀` is FALSE (since `(false, true) ≠ (false, false)`),
+      whereas `viewTaken back view r₁ r₀` is TRUE (matching `properties.rs` modulo `view`)! -/
+theorem view_exact_target_misses_fair_step :
+    let view : Bool × Bool → Bool := Prod.fst
+    let back : Bool × Bool → Bool × Bool → Prop := fun s s' => s.1 = true ∧ s' = (false, true)
+    let r₀ : Bool × Bool := (false, false)
+    let r₁ : Bool × Bool := (true, true)
+    ¬ back r₁ r₀ ∧ viewTaken back view r₁ r₀ := by
+  dsimp only [viewTaken]
+  refine ⟨?_, (false, true), ⟨rfl, rfl⟩, by decide, rfl⟩
+  rintro ⟨_, h⟩
+  cases h
+
+/-- **Dropping View Self-Edges Breaks Weak Fairness (`view_self_edge_required_for_wf`):**
+    Mechanizes T12 (`tests/view.rs::view_liveness_keeps_changing_self_edge_under_weak_fairness`):
+    - State `Bool`, `next b b' := b' = !b`, constant `view _ := ()`.
+    - `next` is enabled at `false` and `viewTaken next view false false` holds (via `t = true ≠ false`),
+      so a view-quotient graph that drops self-edges (`s' = s` in view) discards the only taken
+      edge and leaves `false` with no fair cycle, whereas retaining the explicit non-stuttering
+      self-edge preserves the weakly fair violation of `◇False`! -/
+theorem view_self_edge_required_for_wf :
+    let next : Bool → Bool → Prop := fun b b' => b' = !b
+    let view : Bool → Unit := fun _ => ()
+    Enabled next false ∧
+    viewTaken next view false false ∧
+    (∃ σ : Behavior Bool, σ 0 = false ∧ NextOrStutter next σ ∧ WeakFair next σ ∧
+      ¬ Satisfies σ (.eventually (.state (fun _ => False)))) := by
+  refine ⟨⟨true, rfl, by decide⟩, ⟨true, rfl, by decide, rfl⟩, ?_⟩
+  let σ : Behavior Bool := fun i => i % 2 == 1
+  have hflip : ∀ i, σ (i + 1) = !(σ i) := by
+    intro i
+    change ((i + 1) % 2 == 1) = !(i % 2 == 1)
+    cases h : i % 2 with
+    | zero =>
+      have h1 : (i + 1) % 2 = 1 := by omega
+      simp [h1]
+    | succ m =>
+      have hm : m = 0 := by omega
+      subst hm
+      have h1 : (i + 1) % 2 = 0 := by omega
+      simp [h1]
+  refine ⟨σ, rfl, fun i => Or.inl (hflip i), ?_, ?_⟩
+  · right
+    intro k
+    refine ⟨k, Nat.le_refl k, hflip k, ?_⟩
+    rw [hflip k]
+    cases σ k <;> decide
+  · rintro ⟨k, hk⟩
+    exact hk
+
 end TypedTLA

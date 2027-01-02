@@ -56,8 +56,12 @@ pub(crate) use continuations::Continuations;
 pub(crate) struct Graph {
     /// Where each state's successors start in `succ`, and one past the last state's.
     start: Vec<u32>,
-    /// Each state's successors, sorted, without the state itself: every state stutters.
+    /// Each state's successors, sorted. Without a model view, self-edges are omitted because
+    /// every state has an implicit stutter; under a view, an explicit `s -> s` edge marks a
+    /// concrete non-stuttering step that stayed in the same view class.
     succ: Vec<u32>,
+    /// True iff `succ` contains at least one explicit non-stuttering self-edge `s -> s`.
+    has_self_loops: bool,
 }
 
 /// A step of the graph: the index of a step in [`Graph::succ`], or a stutter.
@@ -67,19 +71,35 @@ impl Graph {
     /// Each parent was expanded once. Only its targets need renumbering.
     /// Sort and deduplicate each row in place, preserving the same step
     /// numbers regardless of worker order. Stutters are implicit.
+    #[cfg(test)]
     pub fn from_rows<T: Copy>(
         rows: &[Range<u32>],
         targets: &[T],
         number: impl Fn(T) -> Option<u32>,
     ) -> Option<Self> {
+        Self::from_rows_with_self_loops(rows, targets, number, false)
+    }
+
+    /// Like [`Graph::from_rows`], optionally preserving explicit non-stuttering self-edges
+    /// (`t == s`) recorded under a model `view`.
+    pub fn from_rows_with_self_loops<T: Copy>(
+        rows: &[Range<u32>],
+        targets: &[T],
+        number: impl Fn(T) -> Option<u32>,
+        keep_self_loops: bool,
+    ) -> Option<Self> {
         let mut start = Vec::with_capacity(rows.len() + 1);
         let mut succ = Vec::with_capacity(targets.len());
+        let mut has_self_loops = false;
         start.push(0);
         for (s, row) in rows.iter().enumerate() {
             let first = succ.len();
             for &target in &targets[row.start as usize..row.end as usize] {
                 let t = number(target)?;
-                if t != s as u32 {
+                if keep_self_loops || t != s as u32 {
+                    if t == s as u32 {
+                        has_self_loops = true;
+                    }
                     succ.push(t);
                 }
             }
@@ -94,7 +114,7 @@ impl Graph {
             succ.truncate(at);
             start.push(at as u32);
         }
-        Some(Graph { start, succ })
+        Some(Graph { start, succ, has_self_loops })
     }
 
     #[cfg(test)]
@@ -141,7 +161,7 @@ impl Graph {
                 fill[t as usize] += 1;
             }
         }
-        Graph { start, succ }
+        Graph { start, succ, has_self_loops: self.has_self_loops }
     }
 
     /// The steps of `s`, as indices of `succ`.
@@ -171,7 +191,7 @@ impl Graph {
         }
         let passed = k != 0 && previous >= s;
         let e = edges.start + k - usize::from(passed);
-        if !passed && (e == edges.end || self.succ[e] > s) {
+        if !passed && (e == edges.end || self.succ[e] >= s) {
             Some((s, STUTTER))
         } else {
             Some((self.succ[e], e as u32))
@@ -412,6 +432,43 @@ mod tests {
                     (0..count).map(|_| (next(states as u64), next(states as u64))).collect();
                 let graph = Graph::new(states, &steps);
                 assert_eq!((graph.start, graph.succ), obvious(states, &steps), "{steps:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn step_cursor_matches_steps_with_explicit_self_loops() {
+        // Property test: when `keep_self_loops = true` (view-quotient graphs), `Graph::step`
+        // must produce the exact same sequence (including both STUTTER and explicit self-edge)
+        // as `Graph::steps` for every state across every adjacency bitmask.
+        let n = 4u32;
+        for mask in 0u32..(1 << 16) {
+            let mut rows = Vec::with_capacity(n as usize);
+            let mut targets = Vec::new();
+            for s in 0..n {
+                let start = targets.len() as u32;
+                for t in 0..n {
+                    if (mask >> (s * n + t)) & 1 != 0 {
+                        targets.push(t);
+                    }
+                }
+                rows.push(start..targets.len() as u32);
+            }
+            let graph = Graph::from_rows_with_self_loops(&rows, &targets, Some, true).unwrap();
+            for s in 0..n {
+                let expected: Vec<(u32, u32)> = graph.steps(s).collect();
+                let mut walked = Vec::new();
+                let mut prev = 0;
+                for k in 0u32.. {
+                    match graph.step(s, k, prev) {
+                        Some((t, e)) => {
+                            walked.push((t, e));
+                            prev = t;
+                        }
+                        None => break,
+                    }
+                }
+                assert_eq!(walked, expected, "mask={mask:#x} state={s}");
             }
         }
     }
@@ -1577,14 +1634,18 @@ impl<'v> PartSearch<'v> {
     /// product component. Mark base edges directly: many product edges can
     /// represent a single step, especially when the tableau branches.
     fn internal_steps(&self, states: &[u32], seen: Option<&mut FairCoverage>) -> Vec<(u32, u32)> {
-        // A singleton has only stutters as internal edges.
-        if self.candidates.iter().all(|component| component.len() == 1) {
+        let product = &self.product;
+        // Without explicit view self-edges, a singleton has only stutters as internal edges.
+        if !product.graph.has_self_loops
+            && self.candidates.iter().all(|component| component.len() == 1)
+        {
             return Vec::new();
         }
-        let product = &self.product;
         let mut edges = vec![0u64; product.graph.succ.len().div_ceil(64)];
         let mut member = vec![false; product.nodes.len()];
-        for component in self.candidates.iter().filter(|c| c.len() > 1) {
+        for component in
+            self.candidates.iter().filter(|c| product.graph.has_self_loops || c.len() > 1)
+        {
             for &n in component {
                 member[n as usize] = true;
             }
@@ -2027,6 +2088,9 @@ impl<'v> Product<'v> {
         if let Some(kept) = &self.kept {
             return kept.of(n).iter().any(|(m, _)| *m == n);
         }
+        if self.graph.has_self_loops {
+            return self.successors(n).any(|(m, _)| m == n);
+        }
         let (s, q) = self.nodes[n as usize];
         self.automaton.stutters(self.values, s, q)
     }
@@ -2142,13 +2206,18 @@ impl<'v> Product<'v> {
     /// Every recursive SCC must still contain a cycle meeting all acceptance sets.
     fn visit_fair(&mut self, component: Vec<u32>, emit: &mut dyn FnMut(FairCycle) -> bool) -> bool {
         if let [n] = component.as_slice() {
-            // Only stutters stay at this node. They take no action, so weak
-            // and strong fairness both require every action to be disabled.
-            let s = self.state(*n);
-            if self.fair.iter().any(|f| self.values.state(f.enabled, s) == f.enabled_positive) {
-                return false;
+            // Without an explicit non-stuttering self-edge (view quotient), only stutters
+            // stay at this node: they take no action, so weak and strong fairness both
+            // require every action to be disabled.
+            let has_explicit_self = self.graph.has_self_loops
+                && self.successors(*n).any(|(m, e)| m == *n && e != STUTTER);
+            if !has_explicit_self {
+                let s = self.state(*n);
+                if self.fair.iter().any(|f| self.values.state(f.enabled, s) == f.enabled_positive) {
+                    return false;
+                }
+                return emit(FairCycle { component });
             }
-            return emit(FairCycle { component });
         }
         // Scan the component once. An internal step settles every clause
         // it takes. Only clauses still missing a witness need enabledness

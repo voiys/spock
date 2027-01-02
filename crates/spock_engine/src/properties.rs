@@ -377,9 +377,21 @@ fn fair(program: &mut Program, fairness: &Fairness, fns: &mut Vec<(FnId, usize, 
             ty: bool,
             span,
         };
+        let match_target = |program: &Program, i: usize| match program.model.view {
+            Some(v) => Expr {
+                kind: ExprKind::Call(v, vec![local(i, state)]),
+                ty: program.fns[v.index()].ret,
+                span,
+            },
+            None => local(i, state),
+        };
         let mut cond = binary(BinOp::Ne, view(program, t), view(program, 0));
         if states == 2 {
-            cond = binary(BinOp::And, binary(BinOp::Eq, local(t, state), local(1, state)), cond);
+            cond = binary(
+                BinOp::And,
+                binary(BinOp::Eq, match_target(program, t), match_target(program, 1)),
+                cond,
+            );
         }
         let mut args = vec![local(0, state)];
         args.extend(fairness.args.iter().map(|arg| {
@@ -431,7 +443,12 @@ fn fair(program: &mut Program, fairness: &Fairness, fns: &mut Vec<(FnId, usize, 
     // `program.model.next` with no extra arguments, `taken(self, next)` reduces exactly to
     // `view(next) != view(self)` — avoiding O(|next|) re-execution of the entire transition
     // relation on every single graph edge in both the CPU and Metal GPU liveness engines.
-    let taken = if fairness.action == program.model.next
+    // Under a model view, a view-quotient edge `(self, next)` connects stored class
+    // representatives whose concrete successor `step` only agrees with `next` modulo `view`
+    // (including non-stuttering self-edges where `next == self` as representatives yet
+    // `step != self`), so this shortcut applies only when no model view is active.
+    let taken = if program.model.view.is_none()
+        && fairness.action == program.model.next
         && fairness.binders.is_empty()
         && fairness.args.is_empty()
     {

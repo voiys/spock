@@ -125,3 +125,52 @@ fn view_supports_liveness_on_view_quotient() {
     let model = "init = State::init; next = State::next; view = State::v; fairness = [weakly_fair(State::next)]; properties = [State::reaches_two];";
     assert_eq!(counts(&check_both(&spec(body, model))), (3, 3));
 }
+
+#[test]
+fn view_liveness_keeps_changing_self_edge_under_weak_fairness() {
+    // Regression for T12: `b` toggles forever while `view` returns constant `false`.
+    // Every step changes `b`, so `WF(next)` holds on the cycle and `eventually(false)` MUST fail.
+    let body = "struct State { b: Bool }
+    impl State {
+        action init() -> State { State { b: false } }
+        action next(self) -> State { State { b: !self.b } }
+        fn key(self) -> Bool { false }
+        fn progress() -> Temporal { eventually(fn(s: State) { false }) }
+    }";
+    let model = "init = State::init; next = State::next; view = State::key; fairness = [weakly_fair(State::next)]; properties = [State::progress];";
+    let report = check_both(&spec(body, model));
+    assert!(
+        matches!(&report.outcome, Outcome::TemporalViolated { name, .. } if name == "State::progress"),
+        "expected State::progress violation under view self-edge, got {:?}",
+        report.outcome
+    );
+    assert_eq!(report.distinct, 1);
+}
+
+#[test]
+fn view_liveness_matches_fair_action_target_modulo_view() {
+    // Regression for T13: `x` alternates false <-> true forever; `view` is `self.x`.
+    // Representative of `x=false` is `(false, false)` while `back((true, true))` produces `(false, true)`.
+    // Matching `back` modulo `view` preserves the strongly fair alternating cycle violating `<>[]!x`.
+    let body = "struct State { x: Bool, b: Bool }
+    impl State {
+        action init() -> State { State { x: false, b: false } }
+        action back(self) -> State {
+            require self.x;
+            State { x: false, b: true }
+        }
+        action next(self) -> State {
+            if self.x { self.back() } else { State { x: true, b: true } }
+        }
+        fn key(self) -> Bool { self.x }
+        fn settles() -> Temporal { eventually(always(!State::key)) }
+    }";
+    let model = "init = State::init; next = State::next; view = State::key; fairness = [strongly_fair(State::back)]; properties = [State::settles];";
+    let report = check_both(&spec(body, model));
+    assert!(
+        matches!(&report.outcome, Outcome::TemporalViolated { name, .. } if name == "State::settles"),
+        "expected State::settles violation under view-matched fairness, got {:?}",
+        report.outcome
+    );
+    assert_eq!(report.distinct, 2);
+}
